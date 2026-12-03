@@ -14,6 +14,7 @@ import json
 import re
 import uuid
 from dataclasses import dataclass
+from datetime import date
 from typing import Any, Optional
 
 from sqlalchemy import text
@@ -126,7 +127,7 @@ class CanonicalJournalsOutboxRepository:
         self,
         tenant_id: str,
         journal_id: str,
-        entry_date: str,
+        entry_date: str | date,
         description: str,
         accounting_method: str,
         currency: str,
@@ -138,6 +139,7 @@ class CanonicalJournalsOutboxRepository:
         reversal_of: Optional[str] = None,
     ) -> CanonicalJournal:
         self._validate_lines(lines)
+        entry_date_val = date.fromisoformat(entry_date) if isinstance(entry_date, str) else entry_date
 
         async with AsyncSession(self._engine) as session:
             async with session.begin():
@@ -173,7 +175,7 @@ class CanonicalJournalsOutboxRepository:
                         f"INSERT INTO {self._tbl('journals')} "
                         "(tenant_id, id, number, entry_date, description, accounting_method, currency, "
                         "status, source_id, reversal_of, reference_id, actor_id, kind) "
-                        "VALUES (:tenant_id, :id, :number, CAST(:entry_date AS date), :description, "
+                        "VALUES (:tenant_id, :id, :number, :entry_date, :description, "
                         ":accounting_method, :currency, 'DRAFT', :source_id, :reversal_of, :reference_id, "
                         ":actor_id, :kind)"
                     ),
@@ -181,7 +183,7 @@ class CanonicalJournalsOutboxRepository:
                         "tenant_id": tenant_id,
                         "id": journal_id,
                         "number": next_number,
-                        "entry_date": entry_date,
+                        "entry_date": entry_date_val,
                         "description": description,
                         "accounting_method": accounting_method.upper(),
                         "currency": currency.upper(),
