@@ -193,17 +193,26 @@ async def startup_event():
 async def shutdown_event():
     await worker.stop()
     await publisher.stop()
+    from src.infrastructure.canonical.runtime import dispose_canonical_runtime
+    await dispose_canonical_runtime()
 
 app.include_router(aging_router, prefix='/api')
 app.include_router(offline_sync_router, prefix='/api')
 
+from src.presentation.canonical_router import router as canonical_router
+app.include_router(canonical_router)
+
 @app.get('/health')
 async def health_check():
+    from src.infrastructure.canonical.runtime import CanonicalStorageConfig
+    storage_cfg = CanonicalStorageConfig.from_env()
     enabled = getattr(app.state, 'outbox_enabled', False)
     worker = getattr(app.state, 'outbox_worker', None)
     running = bool(worker and worker.running)
     error = worker.last_poll_error if worker else None
     result = {'status': 'healthy' if not enabled or (running and not error) else 'degraded',
+              'storageMode': storage_cfg.storage_mode,
+              'canonicalSchema': storage_cfg.schema if storage_cfg.is_canonical else None,
               'eventDelivery': {'enabled': enabled, 'running': running, 'pollingError': error}}
     return JSONResponse(result, status_code=200 if result['status'] == 'healthy' else 503)
 

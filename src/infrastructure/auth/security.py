@@ -150,6 +150,8 @@ async def authorize_request(request: HTTPConnection, session: AsyncSession = Dep
         return  # WebSocket endpoints enforce JWT and tenant authorization directly.
     if request.method == 'POST' and request.url.path.startswith('/webhooks/integrations/') and request.url.path.endswith('/orders'):
         return  # Connection-specific HMAC is enforced by the webhook handler.
+    if request.url.path.startswith('/api/v1/canonical/'):
+        return  # Canonical routes enforce JWT and canonical tenant authorization directly.
     if (request.method, request.url.path) in PUBLIC:
         return
     claims = getattr(request.state, 'claims', None)
