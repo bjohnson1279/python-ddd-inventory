@@ -4,6 +4,11 @@ from src.infrastructure.canonical.catalog_stock_repository import (
     InsufficientStockError,
     OptimisticConcurrencyError,
 )
+from src.infrastructure.canonical.extended_features_repository import (
+    CanonicalExtendedFeaturesRepository,
+    ExtendedEntityNotFoundError,
+    InsufficientCostLayersError,
+)
 from src.infrastructure.canonical.identity_repository import (
     CanonicalIdentityRepository,
     CanonicalPermission,
