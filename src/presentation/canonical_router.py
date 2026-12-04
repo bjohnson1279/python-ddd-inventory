@@ -145,7 +145,7 @@ def _serialize_stock(stock: Any) -> dict[str, Any]:
 @router.post("/catalog/variants")
 async def upsert_variant(payload: VariantUpsertRequest, request: Request):
     tenant_id, runtime = _require_canonical_context(request)
-    variant = await runtime.catalog_stock.upsert_product_and_variant(
+    await runtime.catalog_stock.upsert_product_and_variant(
         tenant_id=tenant_id,
         product_id=payload.productId,
         product_name=payload.productName,
@@ -159,11 +159,16 @@ async def upsert_variant(payload: VariantUpsertRequest, request: Request):
     if payload.primaryBarcode:
         await runtime.catalog_stock.assign_barcode(
             tenant_id=tenant_id,
+            value=payload.primaryBarcode,
             variant_id=payload.variantId,
-            barcode_value=payload.primaryBarcode,
             is_primary=True,
         )
-    return asdict(variant)
+    return {
+        "tenantId": tenant_id,
+        "productId": payload.productId,
+        "variantId": payload.variantId,
+        "sku": payload.sku,
+    }
 
 
 @router.get("/stock/sku/{sku}/{location_id}")

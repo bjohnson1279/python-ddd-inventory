@@ -120,6 +120,8 @@ def test_canonical_routes_enforce_jwt_tenant_and_storage_mode(monkeypatch):
         ),
         catalog_stock=SimpleNamespace(
             ensure_tenant_and_location=AsyncMock(return_value=None),
+            upsert_product_and_variant=AsyncMock(return_value=None),
+            assign_barcode=AsyncMock(return_value=None),
             get_variant_by_sku=AsyncMock(return_value={"id": "v-1", "sku": "SKU-1"}),
         ),
         journals_outbox=SimpleNamespace(),
@@ -138,6 +140,27 @@ def test_canonical_routes_enforce_jwt_tenant_and_storage_mode(monkeypatch):
         assert res_tenant.status_code == 200
         assert res_tenant.json()["id"] == "tenant-alpha"
         fake_runtime.catalog_stock.ensure_tenant_and_location.assert_awaited_once()
+
+        res_var = client.post(
+            "/api/v1/canonical/catalog/variants",
+            headers=headers,
+            json={
+                "productId": "p-1",
+                "productName": "Widget",
+                "variantId": "v-1",
+                "sku": "SKU-1",
+                "priceCents": 1500,
+                "primaryBarcode": "BC-1",
+            },
+        )
+        assert res_var.status_code == 200
+        assert res_var.json()["variantId"] == "v-1"
+        fake_runtime.catalog_stock.assign_barcode.assert_awaited_once_with(
+            tenant_id="tenant-alpha",
+            value="BC-1",
+            variant_id="v-1",
+            is_primary=True,
+        )
 
         res_perm = client.get(
             "/api/v1/canonical/identity/users/u-1/permissions/inventory:write",
