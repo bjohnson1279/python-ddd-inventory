@@ -21,12 +21,22 @@ from src.infrastructure.canonical.journals_outbox_repository import (
     JournalNotFoundError,
 )
 
+from src.infrastructure.canonical.runtime import (
+    CanonicalStorageConfig,
+    CanonicalStorageRuntime,
+    dispose_canonical_runtime,
+    get_canonical_runtime,
+    set_canonical_runtime,
+)
+
 __all__ = [
     "CanonicalCatalogStockRepository",
     "CanonicalIdentityRepository",
     "CanonicalPermission",
     "CanonicalRole",
+    "CanonicalStorageConfig",
     "CanonicalStorageError",
+    "CanonicalStorageRuntime",
     "CanonicalTenant",
     "CanonicalUser",
     "CanonicalUserAuthorization",
@@ -38,4 +48,7 @@ __all__ = [
     "CanonicalOutboxEvent",
     "JournalBalanceError",
     "JournalNotFoundError",
+    "dispose_canonical_runtime",
+    "get_canonical_runtime",
+    "set_canonical_runtime",
 ]
