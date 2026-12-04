@@ -125,6 +125,21 @@ def test_canonical_routes_enforce_jwt_tenant_and_storage_mode(monkeypatch):
             get_variant_by_sku=AsyncMock(return_value={"id": "v-1", "sku": "SKU-1"}),
         ),
         journals_outbox=SimpleNamespace(),
+        extended_features=SimpleNamespace(
+            create_accounting_period=AsyncMock(
+                return_value=SimpleNamespace(
+                    tenant_id="tenant-alpha",
+                    id="per-1",
+                    name="2026-Q4",
+                    start_date="2026-10-01",
+                    end_date="2026-12-31",
+                    status="OPEN",
+                    closed_at=None,
+                    closed_by=None,
+                )
+            ),
+            get_serial_by_number=AsyncMock(return_value=None),
+        ),
     )
     set_canonical_runtime(fake_runtime)
     try:
@@ -168,5 +183,8 @@ def test_canonical_routes_enforce_jwt_tenant_and_storage_mode(monkeypatch):
         )
         assert res_perm.status_code == 200
         assert res_perm.json()["allowed"] is True
+
+        res_sn_404 = client.get("/api/v1/canonical/serials/MISSING", headers=headers)
+        assert res_sn_404.status_code == 404
     finally:
         set_canonical_runtime(None)
