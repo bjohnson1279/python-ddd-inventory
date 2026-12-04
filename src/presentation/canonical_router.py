@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict
+from decimal import Decimal
 from typing import Any, Optional
 
 from fastapi import APIRouter, HTTPException, Request
@@ -11,6 +12,10 @@ from pydantic import BaseModel, Field
 from src.infrastructure.canonical.catalog_stock_repository import (
     InsufficientStockError,
     OptimisticConcurrencyError,
+)
+from src.infrastructure.canonical.extended_features_repository import (
+    ExtendedEntityNotFoundError,
+    InsufficientCostLayersError,
 )
 from src.infrastructure.canonical.journals_outbox_repository import JournalBalanceError
 from src.infrastructure.canonical.runtime import (
@@ -315,3 +320,304 @@ async def check_permission(user_id: str, permission_id: str, request: Request):
     tenant_id, runtime = _require_canonical_context(request)
     allowed = await runtime.identity.has_permission(tenant_id, user_id, permission_id)
     return {"tenantId": tenant_id, "userId": user_id, "permissionId": permission_id, "allowed": allowed}
+
+
+def _json_safe(obj: Any) -> Any:
+    if isinstance(obj, Decimal):
+        return str(obj)
+    if isinstance(obj, dict):
+        return {k: _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_json_safe(v) for v in obj]
+    return obj
+
+
+class PeriodCreateRequest(BaseModel):
+    id: str
+    name: str
+    startDate: str
+    endDate: str
+
+
+class PeriodCloseRequest(BaseModel):
+    closedBy: str
+
+
+class CostLayerCreateRequest(BaseModel):
+    id: str
+    variantId: str
+    locationId: str
+    quantity: float | str
+    unitCostCents: int
+    currency: str = "USD"
+    method: str = "FIFO"
+    sourceMovementId: Optional[str] = None
+
+
+class CostLayerConsumeRequest(BaseModel):
+    variantId: str
+    locationId: str
+    quantity: float | str
+    method: str = "FIFO"
+
+
+class LotUpsertRequest(BaseModel):
+    id: str
+    variantId: str
+    locationId: str
+    lotNumber: str
+    quantity: float | str
+    status: str = "ACTIVE"
+    manufacturedAt: Optional[str] = None
+    expiresAt: Optional[str] = None
+
+
+class SerialRegisterRequest(BaseModel):
+    id: str
+    variantId: str
+    serialNumber: str
+    locationId: Optional[str] = None
+    lotId: Optional[str] = None
+    status: str = "AVAILABLE"
+    unitCostCents: Optional[int] = None
+    currency: Optional[str] = None
+
+
+class KitComponentRequest(BaseModel):
+    kitVariantId: str
+    componentVariantId: str
+    quantity: float | str
+
+
+class SupplierUpsertRequest(BaseModel):
+    id: str
+    code: str
+    name: str
+    email: Optional[str] = None
+    currency: str = "USD"
+    active: bool = True
+
+
+class PurchaseOrderCreateRequest(BaseModel):
+    id: str
+    supplierId: str
+    locationId: str
+    poNumber: str
+    currency: str = "USD"
+    status: str = "SUBMITTED"
+    lines: list[dict[str, Any]]
+
+
+class LineReceiveRequest(BaseModel):
+    variantId: str
+    quantity: float | str
+
+
+class TransferCreateRequest(BaseModel):
+    id: str
+    fromLocationId: str
+    toLocationId: str
+    status: str = "IN_TRANSIT"
+    lines: list[dict[str, Any]]
+
+
+@router.post("/periods")
+async def create_period(payload: PeriodCreateRequest, request: Request):
+    tenant_id, runtime = _require_canonical_context(request)
+    p = await runtime.extended_features.create_accounting_period(
+        tenant_id, payload.id, payload.name, payload.startDate, payload.endDate
+    )
+    return _json_safe(asdict(p))
+
+
+@router.post("/periods/{period_id}/close")
+async def close_period(period_id: str, payload: PeriodCloseRequest, request: Request):
+    tenant_id, runtime = _require_canonical_context(request)
+    p = await runtime.extended_features.close_accounting_period(tenant_id, period_id, payload.closedBy)
+    if p is None:
+        raise HTTPException(status_code=404, detail="Accounting period not found")
+    return _json_safe(asdict(p))
+
+
+@router.get("/periods/{period_id}")
+async def get_period(period_id: str, request: Request):
+    tenant_id, runtime = _require_canonical_context(request)
+    p = await runtime.extended_features.get_accounting_period(tenant_id, period_id)
+    if p is None:
+        raise HTTPException(status_code=404, detail="Accounting period not found")
+    return _json_safe(asdict(p))
+
+
+@router.post("/cost-layers")
+async def add_cost_layer(payload: CostLayerCreateRequest, request: Request):
+    tenant_id, runtime = _require_canonical_context(request)
+    layer = await runtime.extended_features.add_cost_layer(
+        tenant_id,
+        payload.id,
+        payload.variantId,
+        payload.locationId,
+        payload.quantity,
+        payload.unitCostCents,
+        currency=payload.currency,
+        method=payload.method,
+        source_movement_id=payload.sourceMovementId,
+    )
+    return _json_safe(asdict(layer))
+
+
+@router.post("/cost-layers/consume")
+async def consume_cost_layers(payload: CostLayerConsumeRequest, request: Request):
+    tenant_id, runtime = _require_canonical_context(request)
+    try:
+        res = await runtime.extended_features.consume_cost_layers(
+            tenant_id, payload.variantId, payload.locationId, payload.quantity, method=payload.method
+        )
+        return _json_safe(asdict(res))
+    except InsufficientCostLayersError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/lots")
+async def upsert_lot(payload: LotUpsertRequest, request: Request):
+    tenant_id, runtime = _require_canonical_context(request)
+    lot = await runtime.extended_features.upsert_lot(
+        tenant_id,
+        payload.id,
+        payload.variantId,
+        payload.locationId,
+        payload.lotNumber,
+        payload.quantity,
+        status=payload.status,
+        manufactured_at=payload.manufacturedAt,
+        expires_at=payload.expiresAt,
+    )
+    return _json_safe(asdict(lot))
+
+
+@router.post("/serials")
+async def register_serial(payload: SerialRegisterRequest, request: Request):
+    tenant_id, runtime = _require_canonical_context(request)
+    sn = await runtime.extended_features.register_serial(
+        tenant_id,
+        payload.id,
+        payload.variantId,
+        payload.serialNumber,
+        location_id=payload.locationId,
+        lot_id=payload.lotId,
+        status=payload.status,
+        unit_cost_cents=payload.unitCostCents,
+        currency=payload.currency,
+    )
+    return _json_safe(asdict(sn))
+
+
+@router.get("/serials/{serial_number}")
+async def get_serial(serial_number: str, request: Request):
+    tenant_id, runtime = _require_canonical_context(request)
+    sn = await runtime.extended_features.get_serial_by_number(tenant_id, serial_number)
+    if sn is None:
+        raise HTTPException(status_code=404, detail="Serial number not found")
+    return _json_safe(asdict(sn))
+
+
+@router.post("/kits/components")
+async def set_kit_component(payload: KitComponentRequest, request: Request):
+    tenant_id, runtime = _require_canonical_context(request)
+    comp = await runtime.extended_features.set_kit_component(
+        tenant_id, payload.kitVariantId, payload.componentVariantId, payload.quantity
+    )
+    return _json_safe(asdict(comp))
+
+
+@router.get("/kits/{kit_variant_id}/components")
+async def list_kit_components(kit_variant_id: str, request: Request):
+    tenant_id, runtime = _require_canonical_context(request)
+    comps = await runtime.extended_features.list_kit_components(tenant_id, kit_variant_id)
+    return [_json_safe(asdict(c)) for c in comps]
+
+
+@router.post("/suppliers")
+async def upsert_supplier(payload: SupplierUpsertRequest, request: Request):
+    tenant_id, runtime = _require_canonical_context(request)
+    sup = await runtime.extended_features.upsert_supplier(
+        tenant_id,
+        payload.id,
+        payload.code,
+        payload.name,
+        email=payload.email,
+        currency=payload.currency,
+        active=payload.active,
+    )
+    return _json_safe(asdict(sup))
+
+
+@router.post("/purchase-orders")
+async def create_purchase_order(payload: PurchaseOrderCreateRequest, request: Request):
+    tenant_id, runtime = _require_canonical_context(request)
+    po = await runtime.extended_features.create_purchase_order(
+        tenant_id,
+        payload.id,
+        payload.supplierId,
+        payload.locationId,
+        payload.poNumber,
+        payload.currency,
+        payload.lines,
+        status=payload.status,
+    )
+    return _json_safe(asdict(po))
+
+
+@router.post("/purchase-orders/{po_id}/receive")
+async def receive_purchase_order(po_id: str, payload: LineReceiveRequest, request: Request):
+    tenant_id, runtime = _require_canonical_context(request)
+    try:
+        po = await runtime.extended_features.receive_purchase_order_line(
+            tenant_id, po_id, payload.variantId, payload.quantity
+        )
+        return _json_safe(asdict(po))
+    except ExtendedEntityNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.get("/purchase-orders/{po_id}")
+async def get_purchase_order(po_id: str, request: Request):
+    tenant_id, runtime = _require_canonical_context(request)
+    po = await runtime.extended_features.get_purchase_order(tenant_id, po_id)
+    if po is None:
+        raise HTTPException(status_code=404, detail="Purchase order not found")
+    return _json_safe(asdict(po))
+
+
+@router.post("/transfers")
+async def create_transfer(payload: TransferCreateRequest, request: Request):
+    tenant_id, runtime = _require_canonical_context(request)
+    tr = await runtime.extended_features.create_transfer(
+        tenant_id,
+        payload.id,
+        payload.fromLocationId,
+        payload.toLocationId,
+        payload.lines,
+        status=payload.status,
+    )
+    return _json_safe(asdict(tr))
+
+
+@router.post("/transfers/{transfer_id}/receive")
+async def receive_transfer(transfer_id: str, payload: LineReceiveRequest, request: Request):
+    tenant_id, runtime = _require_canonical_context(request)
+    try:
+        tr = await runtime.extended_features.receive_transfer_line(
+            tenant_id, transfer_id, payload.variantId, payload.quantity
+        )
+        return _json_safe(asdict(tr))
+    except ExtendedEntityNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.get("/transfers/{transfer_id}")
+async def get_transfer(transfer_id: str, request: Request):
+    tenant_id, runtime = _require_canonical_context(request)
+    tr = await runtime.extended_features.get_transfer(tenant_id, transfer_id)
+    if tr is None:
+        raise HTTPException(status_code=404, detail="Transfer not found")
+    return _json_safe(asdict(tr))
