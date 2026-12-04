@@ -881,12 +881,12 @@ class CanonicalExtendedFeaturesRepository:
             async with session.begin():
                 await self._set_tenant_context(session, tenant_id)
                 st = status.upper()
+                shipped_expr = "now()" if st == "IN_TRANSIT" else "NULL"
                 await session.execute(
                     text(
                         f"INSERT INTO {self._tbl('transfers')} "
                         "(tenant_id, id, from_location_id, to_location_id, status, shipped_at) "
-                        "VALUES (:tenant_id, :id, :from_loc, :to_loc, :status, "
-                        "CASE WHEN :status = 'IN_TRANSIT' THEN now() ELSE NULL END)"
+                        f"VALUES (:tenant_id, :id, :from_loc, :to_loc, :status, {shipped_expr})"
                     ),
                     {
                         "tenant_id": tenant_id,
