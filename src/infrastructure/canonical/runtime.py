@@ -31,9 +31,16 @@ def to_asyncpg_dsn(dsn: str) -> str:
     return dsn
 
 
+_POSTGRES_PREFIXES = ("postgresql://", "postgres://", "postgresql+asyncpg://", "postgresql+psycopg://")
+
+
+def _is_postgres_dsn(dsn: Optional[str]) -> bool:
+    return bool(dsn and dsn.lower().startswith(_POSTGRES_PREFIXES))
+
+
 @dataclass(frozen=True)
 class CanonicalStorageConfig:
-    storage_mode: str = "legacy"
+    storage_mode: str = "canonical"
     schema: str = "inventory"
     database_url: Optional[str] = None
 
@@ -43,13 +50,17 @@ class CanonicalStorageConfig:
 
     @classmethod
     def from_env(cls) -> "CanonicalStorageConfig":
-        raw_mode = (os.getenv("STORAGE_MODE") or "legacy").strip().lower()
+        db_url = (os.getenv("CANONICAL_DATABASE_URL") or os.getenv("DATABASE_URL") or "").strip() or None
+        explicit_mode = (os.getenv("STORAGE_MODE") or "").strip().lower()
+        if explicit_mode:
+            raw_mode = explicit_mode
+        else:
+            raw_mode = "canonical" if _is_postgres_dsn(db_url) else "legacy"
         if raw_mode not in _VALID_MODES:
             raise ValueError(f"Unsupported STORAGE_MODE: {raw_mode!r} (expected 'legacy' or 'canonical')")
         schema = (os.getenv("CANONICAL_SCHEMA") or "inventory").strip()
         if not _SCHEMA_RE.match(schema) or schema in _RESERVED_SCHEMAS:
             raise ValueError(f"Invalid CANONICAL_SCHEMA: {schema!r}")
-        db_url = (os.getenv("CANONICAL_DATABASE_URL") or os.getenv("DATABASE_URL") or "").strip() or None
         if raw_mode == "canonical" and not db_url:
             raise ValueError("CANONICAL_DATABASE_URL (or DATABASE_URL) is required when STORAGE_MODE=canonical")
         return cls(storage_mode=raw_mode, schema=schema, database_url=db_url)
