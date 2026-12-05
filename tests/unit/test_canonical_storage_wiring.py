@@ -57,10 +57,24 @@ def test_storage_config_defaults_and_validation(monkeypatch):
     monkeypatch.delenv("STORAGE_MODE", raising=False)
     monkeypatch.delenv("CANONICAL_SCHEMA", raising=False)
     monkeypatch.delenv("CANONICAL_DATABASE_URL", raising=False)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    # Without a PostgreSQL URL, gracefully falls back to legacy
     cfg = CanonicalStorageConfig.from_env()
     assert cfg.storage_mode == "legacy"
     assert cfg.is_canonical is False
     assert cfg.schema == "inventory"
+
+    # With a PostgreSQL URL and STORAGE_MODE unset, defaults to canonical
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@localhost:5432/db")
+    cfg_default = CanonicalStorageConfig.from_env()
+    assert cfg_default.storage_mode == "canonical"
+    assert cfg_default.is_canonical is True
+
+    # Explicit STORAGE_MODE=legacy overrides default
+    monkeypatch.setenv("STORAGE_MODE", "legacy")
+    cfg_legacy = CanonicalStorageConfig.from_env()
+    assert cfg_legacy.storage_mode == "legacy"
+    assert cfg_legacy.is_canonical is False
 
     monkeypatch.setenv("STORAGE_MODE", "invalid")
     with pytest.raises(ValueError, match="Unsupported STORAGE_MODE"):
@@ -83,7 +97,8 @@ def test_storage_config_defaults_and_validation(monkeypatch):
 
 
 def test_health_reports_storage_mode(monkeypatch):
-    monkeypatch.delenv("STORAGE_MODE", raising=False)
+    monkeypatch.setenv("STORAGE_MODE", "legacy")
+    monkeypatch.delenv("CANONICAL_DATABASE_URL", raising=False)
     client = TestClient(app)
     res = client.get("/health")
     assert res.status_code == 200
@@ -91,7 +106,7 @@ def test_health_reports_storage_mode(monkeypatch):
     assert body["storageMode"] == "legacy"
     assert body["canonicalSchema"] is None
 
-    monkeypatch.setenv("STORAGE_MODE", "canonical")
+    monkeypatch.delenv("STORAGE_MODE", raising=False)
     monkeypatch.setenv("CANONICAL_DATABASE_URL", "postgresql://u:p@localhost:5432/db")
     monkeypatch.setenv("CANONICAL_SCHEMA", "inventory")
     res2 = client.get("/health")
@@ -103,7 +118,7 @@ def test_health_reports_storage_mode(monkeypatch):
 
 def test_canonical_routes_enforce_jwt_tenant_and_storage_mode(monkeypatch):
     client = TestClient(app)
-    monkeypatch.delenv("STORAGE_MODE", raising=False)
+    monkeypatch.setenv("STORAGE_MODE", "legacy")
     set_canonical_runtime(None)
 
     # Missing token -> 401
