@@ -185,6 +185,9 @@ app.include_router(tenant_admin_router)
 from src.presentation.crdt_router import router as crdt_router
 app.include_router(crdt_router)
 
+from src.presentation.autonomous_router import router as autonomous_router
+app.include_router(autonomous_router)
+
 publisher = KafkaPublisher()
 worker = OutboxWorker(publisher)
 
@@ -208,6 +211,7 @@ app.include_router(aging_router, prefix='/api')
 app.include_router(offline_sync_router, prefix='/api')
 app.include_router(tenant_admin_router, prefix='/api')
 app.include_router(crdt_router, prefix='/api')
+app.include_router(autonomous_router, prefix='/api')
 
 from src.presentation.canonical_router import router as canonical_router
 app.include_router(canonical_router)

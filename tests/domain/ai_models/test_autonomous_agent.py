@@ -8,6 +8,8 @@ def test_autonomous_inventory_agent_instantiation():
 def test_evaluate_stockout_risks():
     """Test evaluate_stockout_risks method."""
     agent = AutonomousInventoryAgent()
-    # The method currently passes, so we just ensure it runs without raising an exception.
-    result = agent.evaluate_stockout_risks()
-    assert result is None
+    assert agent.evaluate_stockout_risks() == []
+    actions = agent.evaluate_stockout_risks([{"sku": "SKU-1", "stock": 2, "minStock": 10}])
+    assert len(actions) == 1
+    assert actions[0]["sku"] == "SKU-1"
+    assert actions[0]["quantity"] == 18
