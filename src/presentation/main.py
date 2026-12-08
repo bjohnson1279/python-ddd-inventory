@@ -179,6 +179,9 @@ app.include_router(aging_router)
 from src.presentation.offline_sync import router as offline_sync_router
 app.include_router(offline_sync_router)
 
+from src.presentation.tenant_admin_router import router as tenant_admin_router
+app.include_router(tenant_admin_router)
+
 publisher = KafkaPublisher()
 worker = OutboxWorker(publisher)
 
@@ -195,9 +198,12 @@ async def shutdown_event():
     await publisher.stop()
     from src.infrastructure.canonical.runtime import dispose_canonical_runtime
     await dispose_canonical_runtime()
+    from src.infrastructure.tenant.provisioning import get_tenant_connection_pool
+    await get_tenant_connection_pool().dispose_all()
 
 app.include_router(aging_router, prefix='/api')
 app.include_router(offline_sync_router, prefix='/api')
+app.include_router(tenant_admin_router, prefix='/api')
 
 from src.presentation.canonical_router import router as canonical_router
 app.include_router(canonical_router)

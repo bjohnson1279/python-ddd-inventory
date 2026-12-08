@@ -68,7 +68,7 @@ def permission_for(path, method):
         if path in ('/workforce/me', '/workforce/shifts') and read or '/shifts/' in path and (read or path.endswith(('/start', '/complete', '/activities'))):
             return 'workforce:self'
         return 'workforce:manage'
-    if path.startswith('/users') or path.startswith('/roles'):
+    if path.startswith('/users') or path.startswith('/roles') or path.startswith('/admin/tenants'):
         return 'users:manage'
     if path.startswith('/auth/'):
         return 'identity:self'
@@ -186,7 +186,11 @@ async def authorize_request(request: HTTPConnection, session: AsyncSession = Dep
     for supplied in request.headers.getlist('x-tenant-id'):
         if supplied != user.tenant_id:
             raise HTTPException(403, 'Tenant ID mismatch')
-    if request.method in ('POST', 'PUT', 'PATCH') and request.headers.get('content-type', '').split(';')[0] == 'application/json':
+    if (
+        not request.url.path.startswith(('/admin/tenants', '/api/admin/tenants'))
+        and request.method in ('POST', 'PUT', 'PATCH')
+        and request.headers.get('content-type', '').split(';')[0] == 'application/json'
+    ):
         if await request.body():
             try:
                 body = await request.json()
