@@ -31,6 +31,8 @@ from src.infrastructure.conformance_models import (
     ComplianceLedgerEntryModel, RfidTagModel, WarehouseLocationModel,
     WebhookSubscriptionModel, WebhookDeliveryModel,
 )
+from src.presentation.crdt_router import CrdtReplicaStateModel
+from src.presentation.autonomous_router import AutonomousExecutionLogModel
 
 
 async def create_related(conn):
@@ -47,7 +49,8 @@ async def create_related(conn):
                   ReportJob, ReportSchedule, AlertConfig, AlertCondition, AlertNotice,
                   OperatorProfile, LaborShift, TaskPerformance, StaffingPlan,
                   ComplianceLedgerEntryModel, RfidTagModel, WarehouseLocationModel,
-                  WebhookSubscriptionModel, WebhookDeliveryModel):
+                  WebhookSubscriptionModel, WebhookDeliveryModel,
+                  CrdtReplicaStateModel, AutonomousExecutionLogModel):
         await conn.run_sync(lambda sync, table=model.__table__: table.create(sync, checkfirst=True))
     upgrades = {
         'python_notifications': {'link': 'VARCHAR'},
