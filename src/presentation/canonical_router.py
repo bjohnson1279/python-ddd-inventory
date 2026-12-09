@@ -13,6 +13,12 @@ from src.infrastructure.canonical.catalog_stock_repository import (
     InsufficientStockError,
     OptimisticConcurrencyError,
 )
+from src.infrastructure.canonical.cycle_count_repository import (
+    CanonicalCycleCount,
+    CycleCountNotFoundError,
+    CycleCountStateError,
+    CycleCountValidationError,
+)
 from src.infrastructure.canonical.extended_features_repository import (
     ExtendedEntityNotFoundError,
     InsufficientCostLayersError,
@@ -621,3 +627,103 @@ async def get_transfer(transfer_id: str, request: Request):
     if tr is None:
         raise HTTPException(status_code=404, detail="Transfer not found")
     return _json_safe(asdict(tr))
+
+
+# ---------------------------------------------------------------------------
+# Cycle counts (migration 0005). The tenant comes from the verified token; a body tenantId that
+# names another tenant is refused with 403. Only a PENDING count owned by the tenant may be
+# submitted (404 / 409 otherwise), and submit reconciles stock in the same transaction.
+# ---------------------------------------------------------------------------
+
+
+class CycleCountStartRequest(BaseModel):
+    tenantId: Optional[str] = None
+    name: str = "Cycle Count"
+    abcClass: str = "A"
+    zone: Optional[str] = None
+    isBlindCount: bool = False
+    locationId: Optional[str] = None
+
+
+class CycleCountSubmitRequest(BaseModel):
+    tenantId: Optional[str] = None
+    id: str = Field(min_length=1)
+    countedLines: list[dict[str, Any]] = Field(default_factory=list)
+
+
+def _refuse_body_tenant(tenant_id: str, claimed: Optional[str]) -> None:
+    if claimed and claimed != tenant_id:
+        raise HTTPException(status_code=403, detail="Tenant ID mismatch")
+
+
+def _cycle_count_json(count: CanonicalCycleCount) -> dict[str, Any]:
+    return {
+        "id": count.id,
+        "tenantId": count.tenant_id,
+        "name": count.name,
+        "status": count.status,
+        "abcClass": count.abc_class,
+        "zone": count.zone,
+        "locationId": count.location_id,
+        "isBlindCount": count.is_blind_count,
+        "createdBy": count.created_by,
+        "createdAt": count.created_at,
+        "completedAt": count.completed_at,
+        "version": count.version,
+    }
+
+
+@router.get("/cycle-counts")
+async def list_cycle_counts(request: Request):
+    tenant_id, runtime = _require_canonical_context(request)
+    return [_cycle_count_json(c) for c in await runtime.cycle_counts.list(tenant_id)]
+
+
+@router.post("/cycle-counts/start", status_code=201)
+async def start_cycle_count(payload: CycleCountStartRequest, request: Request):
+    tenant_id, runtime = _require_canonical_context(request)
+    _refuse_body_tenant(tenant_id, payload.tenantId)
+    claims = getattr(request.state, "claims", None) or {}
+    try:
+        count = await runtime.cycle_counts.start(
+            tenant_id,
+            payload.name,
+            abc_class=payload.abcClass,
+            zone=payload.zone,
+            is_blind=payload.isBlindCount,
+            location_id=payload.locationId or None,
+            created_by=claims.get("sub") if isinstance(claims.get("sub"), str) else None,
+        )
+    except CycleCountValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return _cycle_count_json(count)
+
+
+@router.post("/cycle-counts/submit")
+async def submit_cycle_count(payload: CycleCountSubmitRequest, request: Request):
+    tenant_id, runtime = _require_canonical_context(request)
+    _refuse_body_tenant(tenant_id, payload.tenantId)
+    try:
+        count, lines = await runtime.cycle_counts.submit(tenant_id, payload.id, payload.countedLines)
+    except CycleCountNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except CycleCountStateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except CycleCountValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {
+        "id": count.id,
+        "status": count.status,
+        "updatedSkus": len(lines),
+        "lines": [
+            {
+                "sku": ln.sku,
+                "variantId": ln.variant_id,
+                "locationId": ln.location_id,
+                "previousQuantity": str(ln.previous_quantity),
+                "countedQuantity": str(ln.counted_quantity),
+                "stockMovementId": ln.stock_movement_id,
+            }
+            for ln in lines
+        ],
+    }
