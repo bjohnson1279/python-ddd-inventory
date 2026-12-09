@@ -4,6 +4,14 @@ from src.infrastructure.canonical.catalog_stock_repository import (
     InsufficientStockError,
     OptimisticConcurrencyError,
 )
+from src.infrastructure.canonical.cycle_count_repository import (
+    CanonicalCycleCount,
+    CanonicalCycleCountLine,
+    CanonicalCycleCountRepository,
+    CycleCountNotFoundError,
+    CycleCountStateError,
+    CycleCountValidationError,
+)
 from src.infrastructure.canonical.extended_features_repository import (
     CanonicalExtendedFeaturesRepository,
     ExtendedEntityNotFoundError,
@@ -36,6 +44,12 @@ from src.infrastructure.canonical.runtime import (
 
 __all__ = [
     "CanonicalCatalogStockRepository",
+    "CanonicalCycleCount",
+    "CanonicalCycleCountLine",
+    "CanonicalCycleCountRepository",
+    "CycleCountNotFoundError",
+    "CycleCountStateError",
+    "CycleCountValidationError",
     "CanonicalIdentityRepository",
     "CanonicalPermission",
     "CanonicalRole",

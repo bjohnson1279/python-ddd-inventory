@@ -10,6 +10,7 @@ from typing import Optional
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from src.infrastructure.canonical.catalog_stock_repository import CanonicalCatalogStockRepository
+from src.infrastructure.canonical.cycle_count_repository import CanonicalCycleCountRepository
 from src.infrastructure.canonical.extended_features_repository import CanonicalExtendedFeaturesRepository
 from src.infrastructure.canonical.identity_repository import CanonicalIdentityRepository
 from src.infrastructure.canonical.journals_outbox_repository import CanonicalJournalsOutboxRepository
@@ -76,6 +77,7 @@ class CanonicalStorageRuntime:
         self.journals_outbox = CanonicalJournalsOutboxRepository(engine, schema=schema)
         self.identity = CanonicalIdentityRepository(engine, schema=schema)
         self.extended_features = CanonicalExtendedFeaturesRepository(engine, schema=schema)
+        self.cycle_counts = CanonicalCycleCountRepository(engine, schema=schema)
 
     @classmethod
     def from_config(cls, config: CanonicalStorageConfig) -> "CanonicalStorageRuntime":
