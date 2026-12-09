@@ -15,6 +15,7 @@ TENANT_TABLES = [
     'python_integration_connections', 'python_integration_orders', 'python_integration_receipts', 'python_integration_deliveries',
     'python_report_jobs', 'python_report_schedules', 'python_alert_config', 'python_alert_conditions', 'python_alert_notices',
     'python_operator_profiles', 'python_labor_shifts', 'python_task_performance', 'python_staffing_plans',
+    'crdt_replica_states', 'autonomous_execution_logs',
 ]
 
 
