@@ -6,8 +6,8 @@ from src.domain.ai_models.copilot import WarehouseDigitalTwin, ConversationalAIC
 from src.presentation import advanced_capabilities_router as acr
 
 
-def _fake_request(tenant_id="tenant-adv"):
-    return SimpleNamespace(state=SimpleNamespace(tenant_id=tenant_id))
+def _fake_request(tenant_id="tenant-adv", roles=("MANAGER",), user_id="u-tester"):
+    return SimpleNamespace(state=SimpleNamespace(tenant_id=tenant_id, roles=list(roles), user_id=user_id, claims={}))
 
 
 def test_copilot_and_digital_twin_domain_unit():
@@ -336,7 +336,7 @@ def test_forecasting_and_approval_workflows_http_routes(client):
     # 12.2 Approval Workflows
     r_tpl = client.post(
         "/api/workflows/templates",
-        json={"eventName": "HIGH_VALUE_ADJUSTMENT", "requiredRoles": ["MANAGER", "FINANCE"]},
+        json={"eventName": "HIGH_VALUE_ADJUSTMENT", "requiredRoles": ["ADMIN", "ADMIN"]},
     )
     assert r_tpl.status_code == 201
 
@@ -355,16 +355,24 @@ def test_forecasting_and_approval_workflows_http_routes(client):
     assert r_get.status_code == 200
     assert r_get.json()["executionId"] == exec_id
 
+    # The test client's user is the tenant ADMIN: claiming a role it does not hold is refused,
+    # for approve and reject alike, and nothing changes.
+    for verb in ("approve", "reject"):
+        spoofed = client.post(f"/api/workflows/{exec_id}/{verb}", json={"role": "MANAGER", "userId": "u-mgr"})
+        assert spoofed.status_code == 403, spoofed.text
+    assert client.get(f"/api/workflows/{exec_id}").json()["status"] == "IN_PROGRESS"
+
     r_app1 = client.post(
         f"/api/workflows/{exec_id}/approve",
-        json={"role": "MANAGER", "userId": "u-mgr", "comments": "Verified"},
+        json={"role": "ADMIN", "userId": "u-spoof", "comments": "Verified"},
     )
     assert r_app1.status_code == 200
     assert r_app1.json()["status"] == "IN_PROGRESS"
+    assert r_app1.json()["steps"][0]["approvedBy"] not in (None, "u-spoof"), "the decider comes from the token"
 
     r_app2 = client.post(
         f"/api/workflows/{exec_id}/approve",
-        json={"role": "FINANCE", "userId": "u-fin", "comments": "Approved"},
+        json={"role": "ADMIN", "comments": "Approved"},
     )
     assert r_app2.status_code == 200
     assert r_app2.json()["status"] == "APPROVED"
@@ -372,7 +380,7 @@ def test_forecasting_and_approval_workflows_http_routes(client):
     # Rejecting an already approved execution returns 409
     r_rej_conflict = client.post(
         f"/api/workflows/{exec_id}/reject",
-        json={"role": "MANAGER", "userId": "u-mgr", "comments": "Too late"},
+        json={"role": "ADMIN", "comments": "Too late"},
     )
     assert r_rej_conflict.status_code == 409
 
@@ -381,7 +389,7 @@ def test_forecasting_and_approval_workflows_http_routes(client):
     exec_id2 = r_start2.json()["executionId"]
     r_rej = client.post(
         f"/api/workflows/{exec_id2}/reject",
-        json={"role": "MANAGER", "userId": "u-mgr", "comments": "Insufficient proof"},
+        json={"role": "ADMIN", "comments": "Insufficient proof"},
     )
     assert r_rej.status_code == 200
     assert r_rej.json()["status"] == "REJECTED"
