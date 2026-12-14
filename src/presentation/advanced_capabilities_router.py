@@ -17,8 +17,10 @@ from src.infrastructure.canonical.approval_repository import (
     ApprovalForbiddenError,
     ApprovalNotFoundError,
     ApprovalValidationError,
+    decider_holds_step_role,
 )
 from src.infrastructure.canonical.runtime import get_canonical_runtime
+from src.presentation.canonical_router import _actor_roles
 from src.domain.intercompany.entity import (
     IntercompanyTransfer,
     TransferPricingRule,
@@ -556,8 +558,21 @@ class WorkflowStartDTO(BaseModel):
 
 class WorkflowDecisionDTO(BaseModel):
     role: str = Field(min_length=1)
-    userId: str = Field(min_length=1)
+    # Ignored: the decider is always the authenticated user. Kept so existing clients still validate.
+    userId: Optional[str] = None
     comments: str = ""
+
+
+def _held_role(request: Request, claimed: str) -> str:
+    """Returns the claimed step role only if the authenticated user holds it, else 403.
+
+    The body names which of the user's roles they are acting in; it never grants a role. Roles
+    compare trimmed and case-insensitively, as the canonical repository does.
+    """
+    wanted = claimed.strip().upper()
+    if not any(isinstance(r, str) and r.strip().upper() == wanted for r in _actor_roles(request)):
+        raise HTTPException(status_code=403, detail=f"You do not hold the {claimed} role")
+    return claimed
 
 
 @router.post("/workflows/templates", status_code=201)
@@ -623,8 +638,9 @@ async def _canonical_decide(canonical, tenant: str, execution_id: str, data: Wor
         req = await canonical.get_request(tenant, execution_id)
         if req is None:
             raise ApprovalNotFoundError("Workflow execution not found")
+        _held_role(request, data.role)
         open_step = req.steps[req.current_step] if req.status in ("PENDING", "ESCALATED") else None
-        if open_step is None or data.role not in (open_step.get("approverRoles") or []):
+        if open_step is None or not decider_holds_step_role(open_step, [data.role]):
             raise HTTPException(status_code=409, detail=f"No pending step for role {data.role}")
         decided = await canonical.decide(
             tenant, execution_id, _token_subject(request), verdict, data.comments or None, decider_roles=[data.role]
@@ -643,7 +659,8 @@ async def approve_workflow_step(execution_id: str, data: WorkflowDecisionDTO, re
     execution = _TENANT_WORKFLOW_EXECUTIONS.get(tenant, {}).get(execution_id)
     if execution is None:
         raise HTTPException(status_code=404, detail="Workflow execution not found")
-    if not execution.approve_step(data.role, data.userId, data.comments):
+    _held_role(request, data.role)
+    if not execution.approve_step(data.role, _token_subject(request), data.comments):
         raise HTTPException(status_code=409, detail=f"No pending step for role {data.role}")
     return _serialize_execution(tenant, execution)
 
@@ -657,6 +674,7 @@ async def reject_workflow_step(execution_id: str, data: WorkflowDecisionDTO, req
     execution = _TENANT_WORKFLOW_EXECUTIONS.get(tenant, {}).get(execution_id)
     if execution is None:
         raise HTTPException(status_code=404, detail="Workflow execution not found")
-    if not execution.reject_step(data.role, data.userId, data.comments):
+    _held_role(request, data.role)
+    if not execution.reject_step(data.role, _token_subject(request), data.comments):
         raise HTTPException(status_code=409, detail=f"No pending step for role {data.role}")
     return _serialize_execution(tenant, execution)

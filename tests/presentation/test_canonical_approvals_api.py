@@ -233,9 +233,9 @@ def test_canonical_approval_routes_need_a_subject_and_runtime(client, fake, monk
 def test_workflow_api_persists_through_canonical_repository(client, fake):
     tpl = client.post("/api/workflows/templates", json={"eventName": "HIGH_VALUE", "requiredRoles": ["MANAGER", "FINANCE"]})
     assert tpl.status_code == 201
-    assert client.post("/api/workflows/templates", json={"eventName": "HIGH_VALUE", "requiredRoles": ["MANAGER"]}).status_code == 201
+    assert client.post("/api/workflows/templates", json={"eventName": "HIGH_VALUE", "requiredRoles": ["ADMIN"]}).status_code == 201
     active = [w for w in fake.workflows.values() if w.is_active]
-    assert len(active) == 1 and [s["approverRoles"] for s in active[0].config["steps"]] == [["MANAGER"]]
+    assert len(active) == 1 and [s["approverRoles"] for s in active[0].config["steps"]] == [["ADMIN"]]
 
     assert client.post("/api/workflows/start", json={"eventName": "UNKNOWN", "payload": {}}).status_code == 404
     started = client.post("/api/workflows/start", json={"eventName": "HIGH_VALUE", "payload": {"qty": 3}})
@@ -246,27 +246,39 @@ def test_workflow_api_persists_through_canonical_repository(client, fake):
     assert req.reference_type == "WorkflowExecution"
 
     # The requester may not approve their own execution.
-    own = client.post(f"/api/workflows/{req.id}/approve", json={"role": "MANAGER", "userId": "spoof"})
+    own = client.post(f"/api/workflows/{req.id}/approve", json={"role": "ADMIN", "userId": "spoof"})
     assert own.status_code == 403
 
+    # The body names a role; it never grants one. The client's user is the tenant ADMIN.
     seeded = fake.seed_request("tenant-1", "u-requester", steps=[
-        {"approverRoles": ["MANAGER"], "requiredCount": 1, "timeoutHours": 0},
+        {"approverRoles": ["ADMIN"], "requiredCount": 1, "timeoutHours": 0},
         {"approverRoles": ["FINANCE"], "requiredCount": 1, "timeoutHours": 0},
     ], trigger="HIGH_VALUE")
-    assert client.post(f"/api/workflows/{seeded.id}/approve", json={"role": "FINANCE", "userId": "x"}).status_code == 409
-    step1 = client.post(f"/api/workflows/{seeded.id}/approve", json={"role": "MANAGER", "userId": "spoof", "comments": "fine"})
+    for verb in ("approve", "reject"):
+        spoofed = client.post(f"/api/workflows/{seeded.id}/{verb}", json={"role": "FINANCE", "userId": "x"})
+        assert spoofed.status_code == 403, spoofed.text
+    assert fake.requests[seeded.id].decisions == []
+    step1 = client.post(f"/api/workflows/{seeded.id}/approve", json={"role": "admin", "userId": "spoof", "comments": "fine"})
     assert step1.status_code == 200, step1.text
     first = step1.json()["steps"][0]
     assert first["status"] == "APPROVED" and first["approvedBy"] != "spoof" and first["comments"] == "fine"
     assert client.get(f"/api/workflows/{seeded.id}").json()["status"] == "IN_PROGRESS"
 
-    rejected = fake.seed_request("tenant-1", "u-requester", trigger="HIGH_VALUE")
-    rej = client.post(f"/api/workflows/{rejected.id}/reject", json={"role": "MANAGER", "userId": "x", "comments": "no"})
+    # A role the user holds but that is not the pending step's is still a 409.
+    later = fake.seed_request("tenant-1", "u-requester", steps=[
+        {"approverRoles": ["FINANCE"], "requiredCount": 1, "timeoutHours": 0},
+    ], trigger="HIGH_VALUE")
+    assert client.post(f"/api/workflows/{later.id}/approve", json={"role": "ADMIN"}).status_code == 409
+
+    rejected = fake.seed_request("tenant-1", "u-requester", steps=ADMIN_STEPS, trigger="HIGH_VALUE")
+    rej = client.post(f"/api/workflows/{rejected.id}/reject", json={"role": "ADMIN", "comments": "no"})
     assert rej.status_code == 200 and rej.json()["status"] == "REJECTED"
-    assert client.post(f"/api/workflows/{rejected.id}/reject", json={"role": "MANAGER", "userId": "x"}).status_code == 409
+    assert client.post(f"/api/workflows/{rejected.id}/reject", json={"role": "ADMIN"}).status_code == 409
 
     assert client.get("/api/workflows/missing").status_code == 404
-    assert client.post("/api/workflows/missing/approve", json={"role": "MANAGER", "userId": "x"}).status_code == 404
+    assert client.post("/api/workflows/missing/approve", json={"role": "MANAGER", "userId": "x"}).status_code == 404, (
+        "an unknown execution is a 404 before any role check"
+    )
     foreign = fake.seed_request("tenant-2", "u-elsewhere", trigger="HIGH_VALUE")
     assert client.get(f"/api/workflows/{foreign.id}").status_code == 404
 
