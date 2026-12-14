@@ -626,7 +626,9 @@ async def _canonical_decide(canonical, tenant: str, execution_id: str, data: Wor
         open_step = req.steps[req.current_step] if req.status in ("PENDING", "ESCALATED") else None
         if open_step is None or data.role not in (open_step.get("approverRoles") or []):
             raise HTTPException(status_code=409, detail=f"No pending step for role {data.role}")
-        decided = await canonical.decide(tenant, execution_id, _token_subject(request), verdict, data.comments or None)
+        decided = await canonical.decide(
+            tenant, execution_id, _token_subject(request), verdict, data.comments or None, decider_roles=[data.role]
+        )
     except _CANONICAL_APPROVAL_ERRORS as exc:
         raise _canonical_error(exc) from exc
     return _serialize_canonical_execution(decided)
