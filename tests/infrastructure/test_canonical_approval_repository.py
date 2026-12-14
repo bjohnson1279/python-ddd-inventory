@@ -6,6 +6,7 @@ import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from sqlalchemy.exc import IntegrityError
 
 from src.infrastructure.canonical import (
     ApprovalConflictError,
@@ -177,3 +178,82 @@ async def test_last_approval_or_any_rejection_closes_the_request():
         req = await repo.decide("t1", "ar-1", "u-mgr", "reject", "no")
     update = session.execute.await_args_list[4].args[1]
     assert (update["status"], update["step"], update["closed"]) == ("REJECTED", 0, True)
+
+
+class _UniqueViolation(Exception):
+    sqlstate = "23505"
+
+
+def _integrity(orig=None):
+    return IntegrityError("INSERT", {}, orig or _UniqueViolation("duplicate key"))
+
+
+@pytest.mark.asyncio
+async def test_workflow_create_replace_and_list():
+    repo = CanonicalApprovalRepository(MagicMock())
+    session, cm = _cm([_res(), _res(one=_workflow_row())])
+    with _patch(cm):
+        wf = await repo.create_workflow("t1", " POs ", "po.place", json.dumps(CONFIG), created_by="u1")
+    assert (wf.id, wf.is_active, wf.config["steps"]) == ("wf-1", True, STEPS)
+    params = session.execute.await_args_list[1].args[1]
+    assert (params["name"], params["trigger_event"], params["is_active"]) == ("POs", "po.place", True)
+
+    _, cm = _cm([_res(), _integrity()])
+    with _patch(cm), pytest.raises(ApprovalConflictError):
+        await repo.create_workflow("t1", "POs", "po.place", CONFIG)
+
+    _, cm = _cm([_res(), _integrity(Exception("fk violation"))])
+    with _patch(cm), pytest.raises(Exception, match="fk violation"):
+        await repo.create_workflow("t1", "POs", "po.place", CONFIG)
+
+    with pytest.raises(ApprovalValidationError):
+        await repo.create_workflow("t1", " ", "po.place", CONFIG)
+    with pytest.raises(ApprovalValidationError):
+        await repo.replace_active_workflow("t1", "POs", "", CONFIG)
+
+    session, cm = _cm([_res(), _res(), _res(one=_workflow_row())])
+    with _patch(cm):
+        wf = await repo.replace_active_workflow("t1", "POs", "po.place", CONFIG, created_by="u1")
+    assert wf.trigger_event == "po.place"
+    assert "SET is_active = false" in _sql(session, 1)
+
+    session, cm = _cm([_res(), _res(all_rows=[_workflow_row(), {**_workflow_row(), "id": "wf-2", "is_active": False}])])
+    with _patch(cm):
+        flows = await repo.list_workflows("t1")
+    assert [(w.id, w.is_active) for w in flows] == [("wf-1", True), ("wf-2", False)]
+
+
+@pytest.mark.asyncio
+async def test_requests_list_get_and_open_validation():
+    repo = CanonicalApprovalRepository(MagicMock())
+    other = {**_request_row(), "id": "ar-2", "reference_id": "PO-2"}
+    _, cm = _cm([_res(), _res(all_rows=[_request_row(), other]), _res(all_rows=[_decision_row()])])
+    with _patch(cm):
+        pending = await repo.list_pending("t1")
+    assert [(r.id, len(r.decisions)) for r in pending] == [("ar-1", 1), ("ar-2", 0)]
+
+    _, cm = _cm([_res(), _res(first=_request_row()), _res(all_rows=[])])
+    with _patch(cm):
+        req = await repo.get_request("t1", "ar-1")
+    assert req.reference_id == "PO-1" and req.payload == {"totalValueCents": 250000}
+
+    _, cm = _cm([_res(), _res(first=None)])
+    with _patch(cm):
+        assert await repo.get_request("t1", "missing") is None
+
+    for args in (
+        ("t1", " ", "po.place", "PurchaseOrder", "PO-1", {}),
+        ("t1", "u", "", "PurchaseOrder", "PO-1", {}),
+        ("t1", "u", "po.place", "PurchaseOrder", 7, {}),
+        ("t1", "u", "po.place", "PurchaseOrder", "PO-1", ["not", "an", "object"]),
+    ):
+        with pytest.raises(ApprovalValidationError):
+            await repo.open_request(*args)
+
+    _, cm = _cm([_res(), _res(first=None)])
+    with _patch(cm):
+        assert await repo.open_request("t1", "u", "po.none", "PurchaseOrder", "PO-1") is None
+
+    _, cm = _cm([_res(), _res(first=_workflow_row()), _integrity()])
+    with _patch(cm), pytest.raises(ApprovalConflictError):
+        await repo.open_request("t1", "u", "po.place", "PurchaseOrder", "PO-1", {"totalValueCents": 250000})
