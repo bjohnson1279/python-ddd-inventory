@@ -776,6 +776,22 @@ def _actor_id(request: Request) -> str:
     raise HTTPException(status_code=401, detail="Token has no subject")
 
 
+def _actor_roles(request: Request) -> list[str]:
+    """Roles of the authenticated user, never a body field.
+
+    The app's authorize_request dependency sets ``request.state.roles`` from the user's stored role;
+    without it (a bare router), the verified token's ``roles`` and ``role`` claims are used.
+    """
+    state_roles = getattr(request.state, "roles", None)
+    if isinstance(state_roles, (list, tuple)):
+        return [r for r in state_roles if isinstance(r, str)]
+    claims = getattr(request.state, "claims", None) or {}
+    roles = [r for r in claims.get("roles") or [] if isinstance(r, str)] if isinstance(claims.get("roles"), list) else []
+    if isinstance(claims.get("role"), str):
+        roles.append(claims["role"])
+    return roles
+
+
 def approval_workflow_json(wf: CanonicalApprovalWorkflow) -> dict[str, Any]:
     return {
         "id": wf.id,
@@ -903,7 +919,10 @@ async def decide_approval_request(request_id: str, payload: ApprovalDecisionRequ
     tenant_id, runtime = _require_canonical_context(request)
     _refuse_body_tenant(tenant_id, payload.tenantId)
     try:
-        req = await runtime.approvals.decide(tenant_id, request_id, _actor_id(request), payload.decision, payload.notes)
+        req = await runtime.approvals.decide(
+            tenant_id, request_id, _actor_id(request), payload.decision, payload.notes,
+            decider_roles=_actor_roles(request),
+        )
     except _APPROVAL_ERRORS as exc:
         raise approval_http_error(exc) from exc
     return approval_request_json(req)

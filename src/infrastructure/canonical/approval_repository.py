@@ -17,7 +17,7 @@ import re
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
@@ -47,7 +47,7 @@ class ApprovalConflictError(RuntimeError):
 
 
 class ApprovalForbiddenError(PermissionError):
-    """The requester tried to decide their own request (HTTP 403)."""
+    """The requester tried to decide their own request, or the decider lacks the step's role (HTTP 403)."""
 
 
 class ApprovalValidationError(ValueError):
@@ -185,6 +185,21 @@ def thresholds_met(config: dict[str, Any], payload: dict[str, Any]) -> bool:
         if not ok:
             return False
     return True
+
+
+def _normalize_role(role: Any) -> str:
+    return role.strip().upper() if isinstance(role, str) else ""
+
+
+def decider_holds_step_role(step: Optional[dict[str, Any]], decider_roles: Iterable[Any]) -> bool:
+    """True when any of the decider's roles is one of the step's approverRoles.
+
+    Roles compare trimmed and case-insensitively, so a token role ``warehouse_manager`` matches a
+    step role ``WAREHOUSE_MANAGER``. No role is implicitly an approver, admin included: a step names
+    every role that may decide it.
+    """
+    allowed = {_normalize_role(r) for r in ((step or {}).get("approverRoles") or [])} - {""}
+    return any(_normalize_role(r) in allowed for r in decider_roles if _normalize_role(r))
 
 
 def normalize_decision(decision: Any) -> str:
@@ -492,12 +507,19 @@ class CanonicalApprovalRepository:
         decider_id: str,
         decision: Any,
         notes: Optional[str] = None,
+        *,
+        decider_roles: Iterable[str],
     ) -> CanonicalApprovalRequest:
         """Records one person's decision on the current step and advances the request.
 
         A rejection closes the request. An approval closes the step once it has requiredCount
         approvals, and the request once its last step closes.
+
+        ``decider_roles`` are the roles of the verified token's user. The decider must hold one of
+        the current step's approverRoles (403 otherwise). The check runs on the row locked FOR
+        UPDATE, so it is made against the step the decision is recorded on.
         """
+        decider_roles = list(decider_roles)
         verdict = normalize_decision(decision)
         if not decider_id or not decider_id.strip():
             raise ApprovalValidationError("an authenticated decider is required")
@@ -516,6 +538,12 @@ class CanonicalApprovalRepository:
                         raise ApprovalConflictError("You have already decided this approval request")
 
                     step_index = req.current_step
+                    step = req.steps[step_index] if step_index < len(req.steps) else None
+                    if not decider_holds_step_role(step, decider_roles):
+                        needed = ", ".join((step or {}).get("approverRoles") or [])
+                        raise ApprovalForbiddenError(
+                            f"Step {step_index + 1} of this approval request can only be decided by: {needed}"
+                        )
                     await session.execute(
                         text(
                             f"INSERT INTO {self._tbl('approval_decisions')} "

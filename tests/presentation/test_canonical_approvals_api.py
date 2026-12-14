@@ -19,6 +19,7 @@ from src.infrastructure.canonical.approval_repository import (
     CanonicalApprovalDecision,
     CanonicalApprovalRequest,
     CanonicalApprovalWorkflow,
+    decider_holds_step_role,
     normalize_decision,
     normalize_workflow_config,
     thresholds_met,
@@ -28,6 +29,8 @@ from src.presentation import canonical_router as cr
 
 NOW = "2026-12-14T00:00:00+00:00"
 STEPS = [{"approverRoles": ["MANAGER"], "requiredCount": 1, "timeoutHours": 0}]
+# The test client's user is the tenant's ADMIN, so steps it should be able to decide name ADMIN.
+ADMIN_STEPS = [{"approverRoles": ["admin"], "requiredCount": 1, "timeoutHours": 0}]
 
 
 class FakeApprovals:
@@ -91,8 +94,9 @@ class FakeApprovals:
         req = self.requests.get(request_id)
         return req if req is not None and req.tenant_id == tenant_id else None
 
-    async def decide(self, tenant_id, request_id, decider_id, decision, notes=None):
+    async def decide(self, tenant_id, request_id, decider_id, decision, notes=None, *, decider_roles):
         verdict = normalize_decision(decision)
+        self.last_decider_roles = list(decider_roles)
         req = await self.get_request(tenant_id, request_id)
         if req is None:
             raise ApprovalNotFoundError("Approval request not found")
@@ -102,6 +106,8 @@ class FakeApprovals:
             raise ApprovalForbiddenError("The requester cannot decide their own request")
         if any(d.decider_id == decider_id for d in req.decisions):
             raise ApprovalConflictError("This user has already decided")
+        if not decider_holds_step_role(req.steps[req.current_step], decider_roles):
+            raise ApprovalForbiddenError("The decider holds none of the step's approverRoles")
         decisions = [*req.decisions, CanonicalApprovalDecision(
             id=str(uuid.uuid4()), step_index=req.current_step, decider_id=decider_id,
             decision=verdict, notes=notes, decided_at=NOW,
@@ -173,7 +179,15 @@ def test_canonical_approval_routes_contract(client, fake):
     # The requester cannot decide their own request.
     assert client.post(f"{BASE}/{own['id']}/decide", json={"decision": "APPROVED"}).status_code == 403
 
-    other = fake.seed_request("tenant-1", "u-requester")
+    # A decider without one of the current step's approverRoles is refused, whatever the body says.
+    managers_only = fake.seed_request("tenant-1", "u-requester")
+    refused = client.post(f"{BASE}/{managers_only.id}/decide", json={"decision": "APPROVED", "roles": ["MANAGER"]})
+    assert refused.status_code == 403, refused.text
+    assert fake.last_decider_roles == ["ADMIN"], "roles come from the authenticated user"
+    assert client.post(f"{BASE}/{managers_only.id}/decide", json={"decision": "REJECTED"}).status_code == 403
+    assert fake.requests[managers_only.id].status == "PENDING" and fake.requests[managers_only.id].decisions == []
+
+    other = fake.seed_request("tenant-1", "u-requester", steps=ADMIN_STEPS)
     assert client.post(f"{BASE}/{other.id}/decide", json={"decision": "MAYBE"}).status_code == 400
     assert client.post(f"{BASE}/{other.id}/decide", json={"tenantId": "tenant-2", "decision": "APPROVED"}).status_code == 403
     approved = client.post(f"{BASE}/{other.id}/decide", json={"decision": "approve", "notes": "ok"})
@@ -187,12 +201,21 @@ def test_canonical_approval_routes_contract(client, fake):
     assert client.post(f"{BASE}/{other.id}/decide", json={"decision": "REJECTED"}).status_code == 409
 
     pending = {r["id"] for r in client.get(f"{BASE}/pending").json()}
-    assert pending == {own["id"]}
+    assert pending == {own["id"], managers_only.id}
     assert client.get(f"{BASE}/{other.id}").json()["status"] == "APPROVED"
 
     foreign = fake.seed_request("tenant-2", "u-elsewhere")
     assert client.get(f"{BASE}/{foreign.id}").status_code == 404
     assert client.post(f"{BASE}/{foreign.id}/decide", json={"decision": "APPROVED"}).status_code == 404
+
+
+def test_actor_roles_prefer_the_authenticated_user_then_token_claims():
+    state = SimpleNamespace(roles=["MANAGER", 7], claims={"roles": ["ADMIN"], "role": "admin"})
+    assert cr._actor_roles(SimpleNamespace(state=state)) == ["MANAGER"]
+    claims_only = SimpleNamespace(state=SimpleNamespace(claims={"roles": ["FINANCE", None], "role": "manager"}))
+    assert cr._actor_roles(claims_only) == ["FINANCE", "manager"]
+    assert cr._actor_roles(SimpleNamespace(state=SimpleNamespace(claims={"roles": "ADMIN"}))) == []
+    assert cr._actor_roles(SimpleNamespace(state=SimpleNamespace())) == []
 
 
 def test_canonical_approval_routes_need_a_subject_and_runtime(client, fake, monkeypatch):

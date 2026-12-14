@@ -16,6 +16,7 @@ from src.infrastructure.canonical import (
     CanonicalApprovalRepository,
 )
 from src.infrastructure.canonical.approval_repository import (
+    decider_holds_step_role,
     normalize_decision,
     normalize_workflow_config,
     thresholds_met,
@@ -133,7 +134,7 @@ async def test_decide_advances_step_then_refuses_requester_and_repeat_decider():
         _res(first=_request_row(step=1)), _res(all_rows=[_decision_row()]),  # reload
     ])
     with _patch(cm):
-        req = await repo.decide("t1", "ar-1", "u-mgr", "APPROVE", "ok")
+        req = await repo.decide("t1", "ar-1", "u-mgr", "APPROVE", "ok", decider_roles=["MANAGER", "FINANCE"])
     assert (req.status, req.current_step, len(req.decisions)) == ("PENDING", 1, 1)
     assert "FOR UPDATE" in _sql(session, 1)
     update = session.execute.await_args_list[4].args[1]
@@ -141,19 +142,38 @@ async def test_decide_advances_step_then_refuses_requester_and_repeat_decider():
 
     _, cm = _cm([_res(), _res(first=_request_row()), _res(all_rows=[])])
     with _patch(cm), pytest.raises(ApprovalForbiddenError):
-        await repo.decide("t1", "ar-1", "u-req", "APPROVED")
+        await repo.decide("t1", "ar-1", "u-req", "APPROVED", decider_roles=["MANAGER"])
 
     _, cm = _cm([_res(), _res(first=_request_row(step=1)), _res(all_rows=[_decision_row()])])
     with _patch(cm), pytest.raises(ApprovalConflictError):
-        await repo.decide("t1", "ar-1", "u-mgr", "APPROVED")
+        await repo.decide("t1", "ar-1", "u-mgr", "APPROVED", decider_roles=["MANAGER", "FINANCE"])
 
     _, cm = _cm([_res(), _res(first=None)])
     with _patch(cm), pytest.raises(ApprovalNotFoundError):
-        await repo.decide("t1", "ar-1", "u-mgr", "APPROVED")
+        await repo.decide("t1", "ar-1", "u-mgr", "APPROVED", decider_roles=["MANAGER", "FINANCE"])
 
     _, cm = _cm([_res(), _res(first=_request_row("APPROVED", 1, "2026-12-14T02:00:00+00:00")), _res(all_rows=[])])
     with _patch(cm), pytest.raises(ApprovalConflictError):
-        await repo.decide("t1", "ar-1", "u-fin", "APPROVED")
+        await repo.decide("t1", "ar-1", "u-fin", "APPROVED", decider_roles=["finance"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("roles, decision", [(["FINANCE"], "APPROVED"), (["ADMIN"], "REJECTED"), ([], "APPROVED")])
+async def test_decide_refuses_a_decider_without_the_current_step_role(roles, decision):
+    repo = CanonicalApprovalRepository(MagicMock())
+    session, cm = _cm([_res(), _res(first=_request_row()), _res(all_rows=[])])
+    with _patch(cm), pytest.raises(ApprovalForbiddenError, match="MANAGER"):
+        await repo.decide("t1", "ar-1", "u-other", decision, decider_roles=roles)
+    assert session.execute.await_count == 3, "nothing is written for a refused decider"
+
+
+def test_step_roles_match_trimmed_and_case_insensitively():
+    step = {"approverRoles": ["WAREHOUSE_MANAGER", " Finance "], "requiredCount": 1, "timeoutHours": 0}
+    assert decider_holds_step_role(step, ["warehouse_manager"])
+    assert decider_holds_step_role(step, ("viewer", "FINANCE"))
+    assert not decider_holds_step_role(step, ["admin"]), "admin is not implicitly an approver"
+    assert not decider_holds_step_role(step, ["", 42])
+    assert not decider_holds_step_role(None, ["MANAGER"])
 
 
 @pytest.mark.asyncio
@@ -165,7 +185,7 @@ async def test_last_approval_or_any_rejection_closes_the_request():
         _res(first=final), _res(all_rows=[_decision_row(), _decision_row("u-fin", 1)]),
     ])
     with _patch(cm):
-        req = await repo.decide("t1", "ar-1", "u-fin", "APPROVED")
+        req = await repo.decide("t1", "ar-1", "u-fin", "APPROVED", decider_roles=["finance"])
     assert req.status == "APPROVED" and req.decided_at
     update = session.execute.await_args_list[4].args[1]
     assert (update["status"], update["closed"]) == ("APPROVED", True)
@@ -175,7 +195,7 @@ async def test_last_approval_or_any_rejection_closes_the_request():
         _res(first=_request_row("REJECTED", 0, "2026-12-14T02:00:00+00:00")), _res(all_rows=[_decision_row(decision="REJECTED")]),
     ])
     with _patch(cm):
-        req = await repo.decide("t1", "ar-1", "u-mgr", "reject", "no")
+        req = await repo.decide("t1", "ar-1", "u-mgr", "reject", "no", decider_roles=["MANAGER", "FINANCE"])
     update = session.execute.await_args_list[4].args[1]
     assert (update["status"], update["step"], update["closed"]) == ("REJECTED", 0, True)
 
