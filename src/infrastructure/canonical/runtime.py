@@ -9,6 +9,7 @@ from typing import Optional
 
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
+from src.infrastructure.canonical.approval_repository import CanonicalApprovalRepository
 from src.infrastructure.canonical.catalog_stock_repository import CanonicalCatalogStockRepository
 from src.infrastructure.canonical.cycle_count_repository import CanonicalCycleCountRepository
 from src.infrastructure.canonical.extended_features_repository import CanonicalExtendedFeaturesRepository
@@ -68,7 +69,7 @@ class CanonicalStorageConfig:
 
 
 class CanonicalStorageRuntime:
-    """Owns the canonical AsyncEngine and all 3 canonical repositories."""
+    """Owns the canonical AsyncEngine and every canonical repository."""
 
     def __init__(self, engine: AsyncEngine, schema: str = "inventory") -> None:
         self._engine = engine
@@ -78,6 +79,7 @@ class CanonicalStorageRuntime:
         self.identity = CanonicalIdentityRepository(engine, schema=schema)
         self.extended_features = CanonicalExtendedFeaturesRepository(engine, schema=schema)
         self.cycle_counts = CanonicalCycleCountRepository(engine, schema=schema)
+        self.approvals = CanonicalApprovalRepository(engine, schema=schema)
 
     @classmethod
     def from_config(cls, config: CanonicalStorageConfig) -> "CanonicalStorageRuntime":

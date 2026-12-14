@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+import os
 import uuid
 from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, HTTPException, Request
@@ -11,6 +12,13 @@ from src.domain.ai_models.copilot import WarehouseDigitalTwin, ConversationalAIC
 from src.domain.ai_models.predictive_engine import PredictiveEngine
 from src.domain.analytics.esg import ESGEmissionsTracker
 from src.domain.workflow import ApprovalWorkflowEngine, WorkflowExecution
+from src.infrastructure.canonical.approval_repository import (
+    ApprovalConflictError,
+    ApprovalForbiddenError,
+    ApprovalNotFoundError,
+    ApprovalValidationError,
+)
+from src.infrastructure.canonical.runtime import get_canonical_runtime
 from src.domain.intercompany.entity import (
     IntercompanyTransfer,
     TransferPricingRule,
@@ -443,9 +451,32 @@ async def detect_forecasting_anomalies(data: ForecastingAnomaliesDTO, request: R
 
 
 # --- 12.2 Configurable Approval Workflows ---
+#
+# With STORAGE_MODE=canonical set explicitly, templates, executions and decisions persist to the
+# shared inventory.approval_* tables (migration 0006) under forced RLS, so a pending approval
+# survives a restart and is visible to every backend. The decider is the token's subject, never
+# the body's userId, and the requester cannot decide their own execution. Without canonical
+# storage the process-local engine below is used and pending approvals do not survive a restart.
 
 _TENANT_WORKFLOW_ENGINES: Dict[str, ApprovalWorkflowEngine] = {}
 _TENANT_WORKFLOW_EXECUTIONS: Dict[str, Dict[str, WorkflowExecution]] = {}
+_WORKFLOW_REFERENCE_TYPE = "WorkflowExecution"
+
+
+def _canonical_approvals():
+    """The canonical approval repository when STORAGE_MODE=canonical is set explicitly, else None."""
+    if (os.getenv("STORAGE_MODE") or "").strip().lower() != "canonical":
+        return None
+    runtime = get_canonical_runtime()
+    return runtime.approvals if runtime is not None else None
+
+
+def _token_subject(request: Request) -> str:
+    claims = getattr(request.state, "claims", None) or {}
+    subject = getattr(request.state, "user_id", None) or claims.get("sub")
+    if not isinstance(subject, str) or not subject.strip():
+        raise HTTPException(status_code=401, detail="Token has no subject")
+    return subject
 
 
 def _workflow_engine_for(tenant_id: str) -> ApprovalWorkflowEngine:
@@ -474,6 +505,45 @@ def _serialize_execution(tenant_id: str, execution: WorkflowExecution) -> Dict[s
     }
 
 
+def _serialize_canonical_execution(req) -> Dict[str, Any]:
+    """Renders a canonical approval request in the execution shape this API has always returned."""
+    by_step = {d.step_index: d for d in req.decisions}
+    steps = []
+    for index, step in enumerate(req.steps):
+        decision = by_step.get(index)
+        steps.append(
+            {
+                "role": (step.get("approverRoles") or [""])[0],
+                "status": decision.decision if decision else "PENDING",
+                "approvedBy": decision.decider_id if decision else None,
+                "approvedAt": decision.decided_at if decision else None,
+                "comments": (decision.notes or "") if decision else "",
+            }
+        )
+    status = {"APPROVED": "APPROVED", "REJECTED": "REJECTED"}.get(req.status, "IN_PROGRESS")
+    return {
+        "tenantId": req.tenant_id,
+        "executionId": req.id,
+        "triggerEvent": req.trigger_event,
+        "status": status,
+        "payload": req.payload,
+        "steps": steps,
+    }
+
+
+def _canonical_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, ApprovalNotFoundError):
+        return HTTPException(status_code=404, detail="Workflow execution not found")
+    if isinstance(exc, ApprovalForbiddenError):
+        return HTTPException(status_code=403, detail=str(exc))
+    if isinstance(exc, ApprovalValidationError):
+        return HTTPException(status_code=400, detail=str(exc))
+    return HTTPException(status_code=409, detail=str(exc))
+
+
+_CANONICAL_APPROVAL_ERRORS = (ApprovalNotFoundError, ApprovalConflictError, ApprovalForbiddenError, ApprovalValidationError)
+
+
 class WorkflowTemplateDTO(BaseModel):
     eventName: str = Field(min_length=1)
     requiredRoles: List[str] = Field(min_length=1)
@@ -493,6 +563,19 @@ class WorkflowDecisionDTO(BaseModel):
 @router.post("/workflows/templates", status_code=201)
 async def register_workflow_template(data: WorkflowTemplateDTO, request: Request):
     tenant = current_tenant(request)
+    canonical = _canonical_approvals()
+    if canonical is not None:
+        config = {
+            "thresholds": [],
+            "steps": [{"approverRoles": [role], "requiredCount": 1, "timeoutHours": 0} for role in data.requiredRoles],
+        }
+        try:
+            await canonical.replace_active_workflow(
+                tenant, data.eventName, data.eventName, config, created_by=_token_subject(request)
+            )
+        except _CANONICAL_APPROVAL_ERRORS as exc:
+            raise _canonical_error(exc) from exc
+        return {"tenantId": tenant, "eventName": data.eventName, "requiredRoles": data.requiredRoles}
     engine = _workflow_engine_for(tenant)
     engine.register_template(data.eventName, data.requiredRoles)
     return {"tenantId": tenant, "eventName": data.eventName, "requiredRoles": data.requiredRoles}
@@ -501,6 +584,17 @@ async def register_workflow_template(data: WorkflowTemplateDTO, request: Request
 @router.post("/workflows/start", status_code=201)
 async def start_approval_workflow(data: WorkflowStartDTO, request: Request):
     tenant = current_tenant(request)
+    canonical = _canonical_approvals()
+    if canonical is not None:
+        try:
+            req = await canonical.open_request(
+                tenant, _token_subject(request), data.eventName, _WORKFLOW_REFERENCE_TYPE, str(uuid.uuid4()), data.payload
+            )
+        except _CANONICAL_APPROVAL_ERRORS as exc:
+            raise _canonical_error(exc) from exc
+        if req is None:
+            raise HTTPException(status_code=404, detail=f"No workflow template registered for {data.eventName}")
+        return _serialize_canonical_execution(req)
     engine = _workflow_engine_for(tenant)
     execution = engine.start_workflow(data.eventName, data.payload)
     if execution is None:
@@ -512,15 +606,38 @@ async def start_approval_workflow(data: WorkflowStartDTO, request: Request):
 @router.get("/workflows/{execution_id}")
 async def get_approval_workflow(execution_id: str, request: Request):
     tenant = current_tenant(request)
+    canonical = _canonical_approvals()
+    if canonical is not None:
+        req = await canonical.get_request(tenant, execution_id)
+        if req is None:
+            raise HTTPException(status_code=404, detail="Workflow execution not found")
+        return _serialize_canonical_execution(req)
     execution = _TENANT_WORKFLOW_EXECUTIONS.get(tenant, {}).get(execution_id)
     if execution is None:
         raise HTTPException(status_code=404, detail="Workflow execution not found")
     return _serialize_execution(tenant, execution)
 
 
+async def _canonical_decide(canonical, tenant: str, execution_id: str, data: WorkflowDecisionDTO, request: Request, verdict: str):
+    try:
+        req = await canonical.get_request(tenant, execution_id)
+        if req is None:
+            raise ApprovalNotFoundError("Workflow execution not found")
+        open_step = req.steps[req.current_step] if req.status in ("PENDING", "ESCALATED") else None
+        if open_step is None or data.role not in (open_step.get("approverRoles") or []):
+            raise HTTPException(status_code=409, detail=f"No pending step for role {data.role}")
+        decided = await canonical.decide(tenant, execution_id, _token_subject(request), verdict, data.comments or None)
+    except _CANONICAL_APPROVAL_ERRORS as exc:
+        raise _canonical_error(exc) from exc
+    return _serialize_canonical_execution(decided)
+
+
 @router.post("/workflows/{execution_id}/approve")
 async def approve_workflow_step(execution_id: str, data: WorkflowDecisionDTO, request: Request):
     tenant = current_tenant(request)
+    canonical = _canonical_approvals()
+    if canonical is not None:
+        return await _canonical_decide(canonical, tenant, execution_id, data, request, "APPROVED")
     execution = _TENANT_WORKFLOW_EXECUTIONS.get(tenant, {}).get(execution_id)
     if execution is None:
         raise HTTPException(status_code=404, detail="Workflow execution not found")
@@ -532,6 +649,9 @@ async def approve_workflow_step(execution_id: str, data: WorkflowDecisionDTO, re
 @router.post("/workflows/{execution_id}/reject")
 async def reject_workflow_step(execution_id: str, data: WorkflowDecisionDTO, request: Request):
     tenant = current_tenant(request)
+    canonical = _canonical_approvals()
+    if canonical is not None:
+        return await _canonical_decide(canonical, tenant, execution_id, data, request, "REJECTED")
     execution = _TENANT_WORKFLOW_EXECUTIONS.get(tenant, {}).get(execution_id)
     if execution is None:
         raise HTTPException(status_code=404, detail="Workflow execution not found")

@@ -7,8 +7,17 @@ from decimal import Decimal
 from typing import Any, Optional
 
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from src.infrastructure.canonical.approval_repository import (
+    ApprovalConflictError,
+    ApprovalForbiddenError,
+    ApprovalNotFoundError,
+    ApprovalValidationError,
+    CanonicalApprovalRequest,
+    CanonicalApprovalWorkflow,
+)
 from src.infrastructure.canonical.catalog_stock_repository import (
     InsufficientStockError,
     OptimisticConcurrencyError,
@@ -727,3 +736,174 @@ async def submit_cycle_count(payload: CycleCountSubmitRequest, request: Request)
             for ln in lines
         ],
     }
+
+
+# ---------------------------------------------------------------------------
+# Approvals (migration 0006). Tenant, requester and decider come from the verified token; a body
+# tenantId that names another tenant is refused with 403. Requests and decisions are stored only
+# in inventory.approval_*, so a pending approval survives a restart of any backend.
+# ---------------------------------------------------------------------------
+
+
+class ApprovalWorkflowCreateRequest(BaseModel):
+    tenantId: Optional[str] = None
+    name: str = ""
+    triggerEvent: str = ""
+    config: Any = None
+    isActive: bool = True
+
+
+class ApprovalOpenRequest(BaseModel):
+    tenantId: Optional[str] = None
+    triggerEvent: str = ""
+    referenceType: str = ""
+    referenceId: str = ""
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+
+class ApprovalDecisionRequest(BaseModel):
+    tenantId: Optional[str] = None
+    decision: Any = None
+    notes: Optional[str] = None
+
+
+def _actor_id(request: Request) -> str:
+    claims = getattr(request.state, "claims", None) or {}
+    for key in ("sub", "actorId", "userId"):
+        val = claims.get(key)
+        if isinstance(val, str) and val.strip():
+            return val
+    raise HTTPException(status_code=401, detail="Token has no subject")
+
+
+def approval_workflow_json(wf: CanonicalApprovalWorkflow) -> dict[str, Any]:
+    return {
+        "id": wf.id,
+        "tenantId": wf.tenant_id,
+        "name": wf.name,
+        "triggerEvent": wf.trigger_event,
+        "config": wf.config,
+        "isActive": wf.is_active,
+        "createdBy": wf.created_by,
+        "createdAt": wf.created_at,
+        "updatedAt": wf.updated_at,
+        "version": wf.version,
+    }
+
+
+def approval_request_json(req: CanonicalApprovalRequest) -> dict[str, Any]:
+    return {
+        "id": req.id,
+        "tenantId": req.tenant_id,
+        "workflowId": req.workflow_id,
+        "triggerEvent": req.trigger_event,
+        "referenceType": req.reference_type,
+        "referenceId": req.reference_id,
+        "requesterId": req.requester_id,
+        "payload": req.payload,
+        "steps": req.steps,
+        "status": req.status,
+        "currentStep": req.current_step,
+        "totalSteps": req.total_steps,
+        "expiresAt": req.expires_at,
+        "createdAt": req.created_at,
+        "updatedAt": req.updated_at,
+        "decidedAt": req.decided_at,
+        "version": req.version,
+        "decisions": [
+            {
+                "id": d.id,
+                "stepIndex": d.step_index,
+                "deciderId": d.decider_id,
+                "decision": d.decision,
+                "notes": d.notes,
+                "decidedAt": d.decided_at,
+            }
+            for d in req.decisions
+        ],
+    }
+
+
+def approval_http_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, ApprovalNotFoundError):
+        return HTTPException(status_code=404, detail=str(exc))
+    if isinstance(exc, ApprovalConflictError):
+        return HTTPException(status_code=409, detail=str(exc))
+    if isinstance(exc, ApprovalForbiddenError):
+        return HTTPException(status_code=403, detail=str(exc))
+    if isinstance(exc, ApprovalValidationError):
+        return HTTPException(status_code=400, detail=str(exc))
+    raise exc
+
+
+_APPROVAL_ERRORS = (ApprovalNotFoundError, ApprovalConflictError, ApprovalForbiddenError, ApprovalValidationError)
+
+
+@router.get("/approvals/workflows")
+async def list_approval_workflows(request: Request):
+    tenant_id, runtime = _require_canonical_context(request)
+    return [approval_workflow_json(w) for w in await runtime.approvals.list_workflows(tenant_id)]
+
+
+@router.post("/approvals/workflows", status_code=201)
+async def create_approval_workflow(payload: ApprovalWorkflowCreateRequest, request: Request):
+    tenant_id, runtime = _require_canonical_context(request)
+    _refuse_body_tenant(tenant_id, payload.tenantId)
+    try:
+        wf = await runtime.approvals.create_workflow(
+            tenant_id,
+            payload.name,
+            payload.triggerEvent,
+            payload.config,
+            is_active=payload.isActive,
+            created_by=_actor_id(request),
+        )
+    except _APPROVAL_ERRORS as exc:
+        raise approval_http_error(exc) from exc
+    return approval_workflow_json(wf)
+
+
+@router.post("/approvals/requests", status_code=201)
+async def open_approval_request(payload: ApprovalOpenRequest, request: Request):
+    tenant_id, runtime = _require_canonical_context(request)
+    _refuse_body_tenant(tenant_id, payload.tenantId)
+    try:
+        req = await runtime.approvals.open_request(
+            tenant_id,
+            _actor_id(request),
+            payload.triggerEvent,
+            payload.referenceType,
+            payload.referenceId,
+            payload.payload,
+        )
+    except _APPROVAL_ERRORS as exc:
+        raise approval_http_error(exc) from exc
+    if req is None:
+        return JSONResponse({"intercepted": False}, status_code=200)
+    return approval_request_json(req)
+
+
+@router.get("/approvals/pending")
+async def list_pending_approvals(request: Request):
+    tenant_id, runtime = _require_canonical_context(request)
+    return [approval_request_json(r) for r in await runtime.approvals.list_pending(tenant_id)]
+
+
+@router.get("/approvals/{request_id}")
+async def get_approval_request(request_id: str, request: Request):
+    tenant_id, runtime = _require_canonical_context(request)
+    req = await runtime.approvals.get_request(tenant_id, request_id)
+    if req is None:
+        raise HTTPException(status_code=404, detail="Approval request not found")
+    return approval_request_json(req)
+
+
+@router.post("/approvals/{request_id}/decide")
+async def decide_approval_request(request_id: str, payload: ApprovalDecisionRequest, request: Request):
+    tenant_id, runtime = _require_canonical_context(request)
+    _refuse_body_tenant(tenant_id, payload.tenantId)
+    try:
+        req = await runtime.approvals.decide(tenant_id, request_id, _actor_id(request), payload.decision, payload.notes)
+    except _APPROVAL_ERRORS as exc:
+        raise approval_http_error(exc) from exc
+    return approval_request_json(req)

@@ -1,3 +1,13 @@
+from src.infrastructure.canonical.approval_repository import (
+    ApprovalConflictError,
+    ApprovalForbiddenError,
+    ApprovalNotFoundError,
+    ApprovalValidationError,
+    CanonicalApprovalDecision,
+    CanonicalApprovalRepository,
+    CanonicalApprovalRequest,
+    CanonicalApprovalWorkflow,
+)
 from src.infrastructure.canonical.catalog_stock_repository import (
     CanonicalCatalogStockRepository,
     CanonicalStorageError,
@@ -43,6 +53,14 @@ from src.infrastructure.canonical.runtime import (
 )
 
 __all__ = [
+    "ApprovalConflictError",
+    "ApprovalForbiddenError",
+    "ApprovalNotFoundError",
+    "ApprovalValidationError",
+    "CanonicalApprovalDecision",
+    "CanonicalApprovalRepository",
+    "CanonicalApprovalRequest",
+    "CanonicalApprovalWorkflow",
     "CanonicalCatalogStockRepository",
     "CanonicalCycleCount",
     "CanonicalCycleCountLine",
