@@ -18,9 +18,10 @@ from src.infrastructure.canonical.approval_repository import (
     CanonicalApprovalRequest,
     CanonicalApprovalWorkflow,
 )
-from src.infrastructure.canonical.catalog_stock_repository import (
-    InsufficientStockError,
-    OptimisticConcurrencyError,
+from src.infrastructure.canonical.stock_mutation_handler import (
+    IDEMPOTENCY_KEY_HEADER,
+    CanonicalStockMutationHandler,
+    StockMutationResult,
 )
 from src.infrastructure.canonical.cycle_count_repository import (
     CanonicalCycleCount,
@@ -74,15 +75,6 @@ class VariantUpsertRequest(BaseModel):
     currency: str = "USD"
     baseUnit: str = "each"
     primaryBarcode: Optional[str] = None
-
-
-class StockMutationRequest(BaseModel):
-    variantId: str
-    locationId: str
-    quantity: float | str
-    mutationId: str
-    reason: Optional[str] = None
-    expectedVersion: Optional[int] = None
 
 
 class JournalPostRequest(BaseModel):
@@ -200,40 +192,50 @@ async def get_stock_by_sku(sku: str, location_id: str, request: Request):
     return _serialize_stock(stock)
 
 
-@router.post("/stock/receive")
-async def receive_stock(payload: StockMutationRequest, request: Request):
-    tenant_id, runtime = _require_canonical_context(request)
+async def _json_body(request: Request) -> dict[str, Any]:
     try:
-        stock = await runtime.catalog_stock.receive_stock(
-            tenant_id=tenant_id,
-            variant_id=payload.variantId,
-            location_id=payload.locationId,
-            quantity=payload.quantity,
-            mutation_id=payload.mutationId,
-            reason=payload.reason or "receive",
-            expected_version=payload.expectedVersion,
-        )
-        return _serialize_stock(stock)
-    except OptimisticConcurrencyError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+        body = await request.json()
+    except ValueError:
+        return {}
+    return body if isinstance(body, dict) else {}
+
+
+def _respond(result: StockMutationResult) -> JSONResponse:
+    return JSONResponse(result.body, status_code=result.status, headers=result.headers or None)
+
+
+# Idempotent: needs an Idempotency-Key header (or mutationId); see stock_mutation_handler.
+@router.post("/stock/receive")
+async def receive_stock(request: Request):
+    tenant_id, runtime = _require_canonical_context(request)
+    handler = CanonicalStockMutationHandler(runtime.catalog_stock)
+    return _respond(await handler.mutate("receive", tenant_id, request.headers.get(IDEMPOTENCY_KEY_HEADER),
+                                         await _json_body(request)))
 
 
 @router.post("/stock/dispatch")
-async def dispatch_stock(payload: StockMutationRequest, request: Request):
+async def dispatch_stock(request: Request):
     tenant_id, runtime = _require_canonical_context(request)
-    try:
-        stock = await runtime.catalog_stock.dispatch_stock(
-            tenant_id=tenant_id,
-            variant_id=payload.variantId,
-            location_id=payload.locationId,
-            quantity=payload.quantity,
-            mutation_id=payload.mutationId,
-            reason=payload.reason or "dispatch",
-            expected_version=payload.expectedVersion,
-        )
-        return _serialize_stock(stock)
-    except (OptimisticConcurrencyError, InsufficientStockError) as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    handler = CanonicalStockMutationHandler(runtime.catalog_stock)
+    return _respond(await handler.mutate("dispatch", tenant_id, request.headers.get(IDEMPOTENCY_KEY_HEADER),
+                                         await _json_body(request)))
+
+
+# Mounted ahead of the legacy catalog router only with STORAGE_MODE=canonical (see main.py), so the
+# client's /barcodes/scan moves canonical stock once per idempotency key.
+scan_router = APIRouter(tags=["canonical"])
+
+SCAN_ROLES = {"ADMIN", "MANAGER", "WAREHOUSE_OPERATOR"}
+
+
+@scan_router.post("/barcodes/scan")
+async def canonical_scan(request: Request):
+    tenant_id, runtime = _require_canonical_context(request)
+    if not SCAN_ROLES & {role.upper() for role in _actor_roles(request)}:
+        raise HTTPException(status_code=403, detail="Insufficient role to scan stock")
+    handler = CanonicalStockMutationHandler(runtime.catalog_stock)
+    return _respond(await handler.scan(tenant_id, request.headers.get(IDEMPOTENCY_KEY_HEADER),
+                                       await _json_body(request)))
 
 
 @router.post("/journals")

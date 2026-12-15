@@ -46,7 +46,8 @@ app.add_middleware(CORSMiddleware,
     allow_origins=[origin.strip() for origin in os.getenv(
         'CORS_ORIGINS', 'http://localhost:3000,http://localhost:5173').split(',') if origin.strip()],
     allow_methods=['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allow_headers=['Authorization', 'Content-Type', 'X-Tenant-ID'])
+    allow_headers=['Authorization', 'Content-Type', 'X-Tenant-ID', 'Idempotency-Key'],
+    expose_headers=['Idempotent-Replayed'])
 
 from src.presentation.auth_router import router as auth_router
 from src.infrastructure.auth.identity import decode_token
@@ -86,6 +87,13 @@ from src.presentation.integration_router import router as integration_router, we
 app.include_router(integration_router)
 app.include_router(integration_router, prefix='/api')
 app.include_router(integration_webhooks)
+from src.infrastructure.canonical.stock_mutation_handler import stock_mutations_use_canonical_storage
+if stock_mutations_use_canonical_storage():
+    # Registered ahead of the legacy catalog router, so /barcodes/scan moves canonical stock once
+    # per idempotency key.
+    from src.presentation.canonical_router import scan_router
+    app.include_router(scan_router)
+    app.include_router(scan_router, prefix='/api')
 from src.presentation.catalog_router import router as catalog_router
 app.include_router(catalog_router)
 app.include_router(catalog_router, prefix='/api')
