@@ -9,8 +9,8 @@ from __future__ import annotations
 
 import re
 import uuid
-from dataclasses import dataclass
-from decimal import Decimal
+from dataclasses import asdict, dataclass
+from decimal import Decimal, InvalidOperation
 from typing import Any, Optional
 
 from sqlalchemy import text
@@ -31,6 +31,32 @@ class InsufficientStockError(CanonicalStorageError):
     """Raised when dispatch would drop available stock below zero."""
 
 
+class IdempotencyKeyReuseError(CanonicalStorageError):
+    """Raised when a key was already used for a different stock mutation (HTTP 422)."""
+
+
+class InvalidIdempotencyKeyError(CanonicalStorageError):
+    """Raised for a missing, blank or over-long idempotency key (HTTP 400)."""
+
+
+IDEMPOTENCY_KEY_MAX_LENGTH = 100
+_MICRO = Decimal("0.000001")
+
+
+def normalize_idempotency_key(raw: Any) -> str:
+    """Trims a caller's idempotency key and refuses one that is missing, blank or too long."""
+    key = raw.strip() if isinstance(raw, str) else ""
+    if not key:
+        raise InvalidIdempotencyKeyError(
+            "An Idempotency-Key header (or mutationId) is required for stock mutations"
+        )
+    if len(key) > IDEMPOTENCY_KEY_MAX_LENGTH:
+        raise InvalidIdempotencyKeyError(
+            f"Idempotency key must be at most {IDEMPOTENCY_KEY_MAX_LENGTH} characters"
+        )
+    return key
+
+
 @dataclass(frozen=True)
 class CanonicalStockRecord:
     tenant_id: str
@@ -41,6 +67,15 @@ class CanonicalStockRecord:
     allocated: Decimal
     in_transit: Decimal
     version: int
+
+
+@dataclass(frozen=True)
+class CanonicalStockMutation(CanonicalStockRecord):
+    """The stock row a mutation produced. On a replay, quantity and version are those the
+    original call returned; allocated and in_transit are current."""
+
+    mutation_id: str
+    replayed: bool
 
 
 class CanonicalCatalogStockRepository:
@@ -216,91 +251,16 @@ class CanonicalCatalogStockRepository:
         mutation_id: str,
         reason: str = "receive",
         expected_version: Optional[int] = None,
-    ) -> CanonicalStockRecord:
-        qty = Decimal(str(quantity))
-        if qty <= 0:
-            raise ValueError("receive quantity must be positive")
+    ) -> CanonicalStockMutation:
+        """Receives stock under an idempotency key (``mutation_id``).
 
-        async with AsyncSession(self._engine) as session:
-            async with session.begin():
-                await self._set_tenant_context(session, tenant_id)
-
-                existing_mv = await session.execute(
-                    text(
-                        f"SELECT id FROM {self._tbl('stock_movements')} "
-                        "WHERE tenant_id = :tenant_id AND mutation_id = :mutation_id"
-                    ),
-                    {"tenant_id": tenant_id, "mutation_id": mutation_id},
-                )
-                if existing_mv.first() is not None:
-                    return await self._load_stock_in_tx(session, tenant_id, variant_id, location_id)
-
-                cur = await session.execute(
-                    text(
-                        f"SELECT quantity, allocated, in_transit, version FROM {self._tbl('stock')} "
-                        "WHERE tenant_id = :tenant_id AND variant_id = :variant_id AND location_id = :location_id "
-                        "FOR UPDATE"
-                    ),
-                    {"tenant_id": tenant_id, "variant_id": variant_id, "location_id": location_id},
-                )
-                row = cur.mappings().first()
-
-                if row is None:
-                    if expected_version is not None and expected_version != 0:
-                        raise OptimisticConcurrencyError(
-                            f"Expected version {expected_version}, but stock row does not exist"
-                        )
-                    await session.execute(
-                        text(
-                            f"INSERT INTO {self._tbl('stock')} "
-                            "(tenant_id, variant_id, location_id, quantity, allocated, in_transit, version) "
-                            "VALUES (:tenant_id, :variant_id, :location_id, :qty, 0, 0, 1)"
-                        ),
-                        {
-                            "tenant_id": tenant_id,
-                            "variant_id": variant_id,
-                            "location_id": location_id,
-                            "qty": qty,
-                        },
-                    )
-                else:
-                    if expected_version is not None and int(row["version"]) != expected_version:
-                        raise OptimisticConcurrencyError(
-                            f"Version mismatch: expected {expected_version}, actual {row['version']}"
-                        )
-                    await session.execute(
-                        text(
-                            f"UPDATE {self._tbl('stock')} "
-                            "SET quantity = quantity + :qty, version = version + 1 "
-                            "WHERE tenant_id = :tenant_id AND variant_id = :variant_id "
-                            "AND location_id = :location_id AND version = :version"
-                        ),
-                        {
-                            "qty": qty,
-                            "tenant_id": tenant_id,
-                            "variant_id": variant_id,
-                            "location_id": location_id,
-                            "version": int(row["version"]),
-                        },
-                    )
-
-                await session.execute(
-                    text(
-                        f"INSERT INTO {self._tbl('stock_movements')} "
-                        "(tenant_id, id, mutation_id, variant_id, location_id, quantity_delta, reason) "
-                        "VALUES (:tenant_id, :id, :mutation_id, :variant_id, :location_id, :delta, :reason)"
-                    ),
-                    {
-                        "tenant_id": tenant_id,
-                        "id": str(uuid.uuid4()),
-                        "mutation_id": mutation_id,
-                        "variant_id": variant_id,
-                        "location_id": location_id,
-                        "delta": qty,
-                        "reason": reason,
-                    },
-                )
-                return await self._load_stock_in_tx(session, tenant_id, variant_id, location_id)
+        The first call applies the change and records the resulting quantity and version on its
+        movement. A retry with the same key returns that recorded outcome with ``replayed=True``
+        and changes nothing; a key already used for a different variant, location or quantity
+        raises :class:`IdempotencyKeyReuseError`.
+        """
+        return await self._apply_movement("receive", tenant_id, variant_id, location_id, quantity,
+                                          mutation_id, reason, expected_version)
 
     async def dispatch_stock(
         self,
@@ -311,24 +271,66 @@ class CanonicalCatalogStockRepository:
         mutation_id: str,
         reason: str = "dispatch",
         expected_version: Optional[int] = None,
-    ) -> CanonicalStockRecord:
-        qty = Decimal(str(quantity))
-        if qty <= 0:
-            raise ValueError("dispatch quantity must be positive")
+    ) -> CanonicalStockMutation:
+        """Dispatches stock under an idempotency key; see :meth:`receive_stock`."""
+        return await self._apply_movement("dispatch", tenant_id, variant_id, location_id, quantity,
+                                          mutation_id, reason, expected_version)
+
+    async def find_variant_by_barcode(self, tenant_id: str, value: str) -> Optional[tuple[str, str]]:
+        """Returns ``(variant_id, sku)`` for a barcode registered in the tenant, else None."""
+        async with AsyncSession(self._engine) as session:
+            async with session.begin():
+                await self._set_tenant_context(session, tenant_id)
+                res = await session.execute(
+                    text(
+                        f"SELECT b.variant_id, v.sku FROM {self._tbl('barcodes')} b "
+                        f"JOIN {self._tbl('variants')} v ON v.tenant_id = b.tenant_id AND v.id = b.variant_id "
+                        "WHERE b.tenant_id = :tenant_id AND b.value = :value"
+                    ),
+                    {"tenant_id": tenant_id, "value": value},
+                )
+                row = res.mappings().first()
+                return (row["variant_id"], row["sku"]) if row else None
+
+    async def _apply_movement(
+        self,
+        direction: str,
+        tenant_id: str,
+        variant_id: str,
+        location_id: str,
+        quantity: Decimal | int | str,
+        mutation_id: str,
+        reason: str,
+        expected_version: Optional[int],
+    ) -> CanonicalStockMutation:
+        key = normalize_idempotency_key(mutation_id)
+        try:
+            qty = Decimal(str(quantity))
+        except (InvalidOperation, ValueError) as exc:
+            raise ValueError(f"{direction} quantity must be positive") from exc
+        if not qty.is_finite() or qty <= 0:
+            raise ValueError(f"{direction} quantity must be positive")
+        delta = qty if direction == "receive" else -qty
 
         async with AsyncSession(self._engine) as session:
             async with session.begin():
                 await self._set_tenant_context(session, tenant_id)
-
-                existing_mv = await session.execute(
+                # Serializes every request that carries this key, so a retry racing its original
+                # waits for it and then replays instead of failing on the unique key.
+                await session.execute(
+                    text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0))"),
+                    {"lock_key": f"stock-mutation:{tenant_id}:{key}"},
+                )
+                prior = (await session.execute(
                     text(
-                        f"SELECT id FROM {self._tbl('stock_movements')} "
+                        "SELECT variant_id, location_id, quantity_delta, quantity_after, version_after "
+                        f"FROM {self._tbl('stock_movements')} "
                         "WHERE tenant_id = :tenant_id AND mutation_id = :mutation_id"
                     ),
-                    {"tenant_id": tenant_id, "mutation_id": mutation_id},
-                )
-                if existing_mv.first() is not None:
-                    return await self._load_stock_in_tx(session, tenant_id, variant_id, location_id)
+                    {"tenant_id": tenant_id, "mutation_id": key},
+                )).mappings().first()
+                if prior is not None:
+                    return await self._replay(session, tenant_id, variant_id, location_id, key, delta, prior)
 
                 cur = await session.execute(
                     text(
@@ -339,53 +341,89 @@ class CanonicalCatalogStockRepository:
                     {"tenant_id": tenant_id, "variant_id": variant_id, "location_id": location_id},
                 )
                 row = cur.mappings().first()
+
                 if row is None:
-                    raise InsufficientStockError("No stock record found for variant/location")
-
-                if expected_version is not None and int(row["version"]) != expected_version:
-                    raise OptimisticConcurrencyError(
-                        f"Version mismatch: expected {expected_version}, actual {row['version']}"
+                    if direction == "dispatch":
+                        raise InsufficientStockError("No stock record found for variant/location")
+                    if expected_version is not None and expected_version != 0:
+                        raise OptimisticConcurrencyError(
+                            f"Expected version {expected_version}, but stock row does not exist"
+                        )
+                    await session.execute(
+                        text(
+                            f"INSERT INTO {self._tbl('stock')} "
+                            "(tenant_id, variant_id, location_id, quantity, allocated, in_transit, version) "
+                            "VALUES (:tenant_id, :variant_id, :location_id, :qty, 0, 0, 1)"
+                        ),
+                        {"tenant_id": tenant_id, "variant_id": variant_id, "location_id": location_id, "qty": qty},
+                    )
+                else:
+                    if expected_version is not None and int(row["version"]) != expected_version:
+                        raise OptimisticConcurrencyError(
+                            f"Version mismatch: expected {expected_version}, actual {row['version']}"
+                        )
+                    if direction == "dispatch":
+                        available = Decimal(str(row["quantity"])) - Decimal(str(row["allocated"]))
+                        if available < qty:
+                            raise InsufficientStockError(
+                                f"Insufficient available stock: requested {qty}, available {available}"
+                            )
+                    await session.execute(
+                        text(
+                            f"UPDATE {self._tbl('stock')} "
+                            "SET quantity = quantity + :delta, version = version + 1 "
+                            "WHERE tenant_id = :tenant_id AND variant_id = :variant_id "
+                            "AND location_id = :location_id AND version = :version"
+                        ),
+                        {
+                            "delta": delta,
+                            "tenant_id": tenant_id,
+                            "variant_id": variant_id,
+                            "location_id": location_id,
+                            "version": int(row["version"]),
+                        },
                     )
 
-                available = Decimal(str(row["quantity"])) - Decimal(str(row["allocated"]))
-                if available < qty:
-                    raise InsufficientStockError(
-                        f"Insufficient available stock: requested {qty}, available {available}"
-                    )
-
-                await session.execute(
-                    text(
-                        f"UPDATE {self._tbl('stock')} "
-                        "SET quantity = quantity - :qty, version = version + 1 "
-                        "WHERE tenant_id = :tenant_id AND variant_id = :variant_id "
-                        "AND location_id = :location_id AND version = :version"
-                    ),
-                    {
-                        "qty": qty,
-                        "tenant_id": tenant_id,
-                        "variant_id": variant_id,
-                        "location_id": location_id,
-                        "version": int(row["version"]),
-                    },
-                )
-
+                after = await self._load_stock_in_tx(session, tenant_id, variant_id, location_id)
                 await session.execute(
                     text(
                         f"INSERT INTO {self._tbl('stock_movements')} "
-                        "(tenant_id, id, mutation_id, variant_id, location_id, quantity_delta, reason) "
-                        "VALUES (:tenant_id, :id, :mutation_id, :variant_id, :location_id, :delta, :reason)"
+                        "(tenant_id, id, mutation_id, variant_id, location_id, quantity_delta, reason, "
+                        "quantity_after, version_after) "
+                        "VALUES (:tenant_id, :id, :mutation_id, :variant_id, :location_id, :delta, :reason, "
+                        ":quantity_after, :version_after)"
                     ),
                     {
                         "tenant_id": tenant_id,
                         "id": str(uuid.uuid4()),
-                        "mutation_id": mutation_id,
+                        "mutation_id": key,
                         "variant_id": variant_id,
                         "location_id": location_id,
-                        "delta": -qty,
+                        "delta": delta,
                         "reason": reason,
+                        "quantity_after": after.quantity,
+                        "version_after": after.version,
                     },
                 )
-                return await self._load_stock_in_tx(session, tenant_id, variant_id, location_id)
+                return CanonicalStockMutation(**asdict(after), mutation_id=key, replayed=False)
+
+    async def _replay(self, session, tenant_id, variant_id, location_id, key, delta, prior) -> CanonicalStockMutation:
+        same_request = (
+            prior["variant_id"] == variant_id
+            and prior["location_id"] == location_id
+            and Decimal(str(prior["quantity_delta"])).quantize(_MICRO) == delta.quantize(_MICRO)
+        )
+        if not same_request:
+            raise IdempotencyKeyReuseError(
+                f"Idempotency key {key} was already used for a different stock mutation"
+            )
+        current = await self._load_stock_in_tx(session, tenant_id, variant_id, location_id)
+        fields = asdict(current)
+        if prior["quantity_after"] is not None:
+            fields["quantity"] = Decimal(str(prior["quantity_after"]))
+            fields["version"] = int(prior["version_after"])
+        # A movement recorded before migration 0007 has no outcome: the current row is returned.
+        return CanonicalStockMutation(**fields, mutation_id=key, replayed=True)
 
     async def list_movements(
         self,
