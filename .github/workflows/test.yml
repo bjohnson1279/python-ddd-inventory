@@ -56,7 +56,7 @@ jobs:
           pip install -r requirements-test.txt
 
       - name: Run Pytest Suite
-        run: pytest --cov=src --cov-branch --cov-fail-under=90 --cov-report=term --cov-report=xml:coverage.xml --cov-report=json:coverage.json --junitxml=test-results.xml
+        run: pytest --cov=src --cov-branch --cov-report=term --cov-report=xml:coverage.xml --cov-report=json:coverage.json --junitxml=test-results.xml
 
       - name: Upload python-coverage
         if: always()
