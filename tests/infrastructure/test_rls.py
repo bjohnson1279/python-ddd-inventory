@@ -4,9 +4,11 @@ from src.infrastructure.auth.rls import install_tenant_policies, TENANT_TABLES, 
 
 
 def test_tenant_tables_count():
-    assert len(TENANT_TABLES) == 51
+    assert len(TENANT_TABLES) == 53
     assert 'products' in TENANT_TABLES
     assert 'python_catalog' in TENANT_TABLES
+    assert 'crdt_replica_states' in TENANT_TABLES
+    assert 'autonomous_execution_logs' in TENANT_TABLES
 
 
 def test_build_table_predicate_default():
@@ -45,8 +47,8 @@ async def test_install_tenant_policies_postgres():
     conn.execute = mock_execute
     await install_tenant_policies(conn)
 
-    # 51 tables * 4 statements = 204 statements, plus 4 for cycle_count_line_items, plus 4 for outbox_events = 212 statements
-    assert len(executed_statements) == 212
+    # 53 tables * 4 statements = 212 statements, plus 4 for cycle_count_line_items, plus 4 for outbox_events = 220 statements
+    assert len(executed_statements) == 220
     assert any('ALTER TABLE "products" ENABLE ROW LEVEL SECURITY' in stmt for stmt in executed_statements)
     assert any('ALTER TABLE cycle_count_line_items ENABLE ROW LEVEL SECURITY' in stmt for stmt in executed_statements)
     assert any('ALTER TABLE outbox_events ENABLE ROW LEVEL SECURITY' in stmt for stmt in executed_statements)

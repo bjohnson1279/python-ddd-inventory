@@ -1,8 +1,9 @@
 [run]
 branch = True
+concurrency = thread, greenlet
 source = src
 
 [report]
-fail_under = 71
+fail_under = 90
 show_missing = True
 precision = 2

@@ -5,6 +5,7 @@ import os
 import time
 from datetime import datetime, timezone
 from fastapi import Depends, HTTPException, Request
+from starlette.requests import HTTPConnection
 from sqlalchemy import select, delete
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -67,7 +68,7 @@ def permission_for(path, method):
         if path in ('/workforce/me', '/workforce/shifts') and read or '/shifts/' in path and (read or path.endswith(('/start', '/complete', '/activities'))):
             return 'workforce:self'
         return 'workforce:manage'
-    if path.startswith('/users') or path.startswith('/roles'):
+    if path.startswith('/users') or path.startswith('/roles') or path.startswith('/admin/tenants'):
         return 'users:manage'
     if path.startswith('/auth/'):
         return 'identity:self'
@@ -122,7 +123,7 @@ def permission_for(path, method):
         return 'catalog:read' if read or path.startswith('/graphql') else 'catalog:write'
     if path.startswith('/barcodes'):
         return 'inventory:write' if path.endswith('/scan') else ('catalog:read' if read else 'catalog:write')
-    if path.startswith('/inventory') or path.startswith('/offline-sync'):
+    if path.startswith('/inventory') or path.startswith('/offline-sync') or path.startswith('/crdt') or path.startswith('/autonomous'):
         if path.endswith('/adjust'):
             return 'counts:manage'
         return 'inventory:read' if read else 'inventory:write'
@@ -144,9 +145,13 @@ def stock_response(request, result):
     return masked
 
 
-async def authorize_request(request: Request, session: AsyncSession = Depends(get_db_session)):
+async def authorize_request(request: HTTPConnection, session: AsyncSession = Depends(get_db_session)):
+    if not isinstance(request, Request):
+        return  # WebSocket endpoints enforce JWT and tenant authorization directly.
     if request.method == 'POST' and request.url.path.startswith('/webhooks/integrations/') and request.url.path.endswith('/orders'):
         return  # Connection-specific HMAC is enforced by the webhook handler.
+    if request.url.path.startswith('/api/v1/canonical/'):
+        return  # Canonical routes enforce JWT and canonical tenant authorization directly.
     if (request.method, request.url.path) in PUBLIC:
         return
     claims = getattr(request.state, 'claims', None)
@@ -181,7 +186,11 @@ async def authorize_request(request: Request, session: AsyncSession = Depends(ge
     for supplied in request.headers.getlist('x-tenant-id'):
         if supplied != user.tenant_id:
             raise HTTPException(403, 'Tenant ID mismatch')
-    if request.method in ('POST', 'PUT', 'PATCH') and request.headers.get('content-type', '').split(';')[0] == 'application/json':
+    if (
+        not request.url.path.startswith(('/admin/tenants', '/api/admin/tenants'))
+        and request.method in ('POST', 'PUT', 'PATCH')
+        and request.headers.get('content-type', '').split(';')[0] == 'application/json'
+    ):
         if await request.body():
             try:
                 body = await request.json()
@@ -197,7 +206,8 @@ async def throttle(session, request, account, action='login'):
     expires = (bucket + 1) * window
     ip = request.client.host if request.client else 'unknown'
     # Never trust forwarded IP headers without a configured proxy trust boundary.
-    subjects = [(f'{action}:ip:{ip}', 30), (f'{action}:account:{account}', 10)]
+    ip_limit = int(os.getenv('AUTH_IP_RATE_LIMIT', '30'))
+    subjects = [(f'{action}:ip:{ip}', ip_limit), (f'{action}:account:{account}', 10)]
     insert = sqlite_insert if session.bind.dialect.name == 'sqlite' else pg_insert
     exceeded = False
     await session.execute(delete(LoginRateModel).where(LoginRateModel.expires_at <= now))

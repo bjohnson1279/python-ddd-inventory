@@ -46,7 +46,8 @@ app.add_middleware(CORSMiddleware,
     allow_origins=[origin.strip() for origin in os.getenv(
         'CORS_ORIGINS', 'http://localhost:3000,http://localhost:5173').split(',') if origin.strip()],
     allow_methods=['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allow_headers=['Authorization', 'Content-Type', 'X-Tenant-ID'])
+    allow_headers=['Authorization', 'Content-Type', 'X-Tenant-ID', 'Idempotency-Key'],
+    expose_headers=['Idempotent-Replayed'])
 
 from src.presentation.auth_router import router as auth_router
 from src.infrastructure.auth.identity import decode_token
@@ -86,12 +87,27 @@ from src.presentation.integration_router import router as integration_router, we
 app.include_router(integration_router)
 app.include_router(integration_router, prefix='/api')
 app.include_router(integration_webhooks)
+from src.infrastructure.canonical.stock_mutation_handler import stock_mutations_use_canonical_storage
+if stock_mutations_use_canonical_storage():
+    # Registered ahead of the legacy catalog router, so /barcodes/scan moves canonical stock once
+    # per idempotency key.
+    from src.presentation.canonical_router import scan_router
+    app.include_router(scan_router)
+    app.include_router(scan_router, prefix='/api')
 from src.presentation.catalog_router import router as catalog_router
 app.include_router(catalog_router)
 app.include_router(catalog_router, prefix='/api')
 from src.presentation.accounting_router import router as accounting_router
 app.include_router(accounting_router)
 app.include_router(accounting_router, prefix='/api')
+from src.presentation.conformance_router import router as conformance_router
+app.include_router(conformance_router)
+app.include_router(conformance_router, prefix='/api')
+from src.presentation.advanced_capabilities_router import router as advanced_capabilities_router
+app.include_router(advanced_capabilities_router)
+app.include_router(advanced_capabilities_router, prefix='/api')
+from src.presentation.websockets import router as websockets_router
+app.include_router(websockets_router)
 
 @app.middleware('http')
 async def authenticate(request: Request, call_next):
@@ -171,6 +187,15 @@ app.include_router(aging_router)
 from src.presentation.offline_sync import router as offline_sync_router
 app.include_router(offline_sync_router)
 
+from src.presentation.tenant_admin_router import router as tenant_admin_router
+app.include_router(tenant_admin_router)
+
+from src.presentation.crdt_router import router as crdt_router
+app.include_router(crdt_router)
+
+from src.presentation.autonomous_router import router as autonomous_router
+app.include_router(autonomous_router)
+
 publisher = KafkaPublisher()
 worker = OutboxWorker(publisher)
 
@@ -185,17 +210,31 @@ async def startup_event():
 async def shutdown_event():
     await worker.stop()
     await publisher.stop()
+    from src.infrastructure.canonical.runtime import dispose_canonical_runtime
+    await dispose_canonical_runtime()
+    from src.infrastructure.tenant.provisioning import get_tenant_connection_pool
+    await get_tenant_connection_pool().dispose_all()
 
 app.include_router(aging_router, prefix='/api')
 app.include_router(offline_sync_router, prefix='/api')
+app.include_router(tenant_admin_router, prefix='/api')
+app.include_router(crdt_router, prefix='/api')
+app.include_router(autonomous_router, prefix='/api')
+
+from src.presentation.canonical_router import router as canonical_router
+app.include_router(canonical_router)
 
 @app.get('/health')
 async def health_check():
+    from src.infrastructure.canonical.runtime import CanonicalStorageConfig
+    storage_cfg = CanonicalStorageConfig.from_env()
     enabled = getattr(app.state, 'outbox_enabled', False)
     worker = getattr(app.state, 'outbox_worker', None)
     running = bool(worker and worker.running)
     error = worker.last_poll_error if worker else None
     result = {'status': 'healthy' if not enabled or (running and not error) else 'degraded',
+              'storageMode': storage_cfg.storage_mode,
+              'canonicalSchema': storage_cfg.schema if storage_cfg.is_canonical else None,
               'eventDelivery': {'enabled': enabled, 'running': running, 'pollingError': error}}
     return JSONResponse(result, status_code=200 if result['status'] == 'healthy' else 503)
 
