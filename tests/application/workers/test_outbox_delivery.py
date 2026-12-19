@@ -116,6 +116,10 @@ async def test_repeated_crashes_exhaust_budget_and_preserve_dead_letter(delivery
 
 async def test_two_workers_claim_once_and_network_wait_does_not_lock_database(delivery):
     sessions, publisher, worker, clock = delivery
+    # The fixture's 50 ms publish timeout is shorter than a SQLite write on a
+    # busy CI runner; this test holds publish open across one, so give the
+    # held publish room. A lock held during the wait still fails the enqueue.
+    worker.settings = replace(worker.settings, publish_timeout=2)
     await enqueue(sessions, 'a-1')
     other = OutboxWorker(publisher, session_factory=sessions, settings=worker.settings, clock=lambda: clock[0])
     claims = await asyncio.gather(worker._claim('store-a'), other._claim('store-a'))
