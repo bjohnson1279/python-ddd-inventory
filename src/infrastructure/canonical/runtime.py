@@ -15,6 +15,7 @@ from src.infrastructure.canonical.cycle_count_repository import CanonicalCycleCo
 from src.infrastructure.canonical.extended_features_repository import CanonicalExtendedFeaturesRepository
 from src.infrastructure.canonical.identity_repository import CanonicalIdentityRepository
 from src.infrastructure.canonical.journals_outbox_repository import CanonicalJournalsOutboxRepository
+from src.infrastructure.canonical.report_repository import CanonicalReportRepository
 
 _SCHEMA_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _RESERVED_SCHEMAS = {"public", "pg_catalog", "information_schema"}
@@ -80,6 +81,7 @@ class CanonicalStorageRuntime:
         self.extended_features = CanonicalExtendedFeaturesRepository(engine, schema=schema)
         self.cycle_counts = CanonicalCycleCountRepository(engine, schema=schema)
         self.approvals = CanonicalApprovalRepository(engine, schema=schema)
+        self.reports = CanonicalReportRepository(engine, schema=schema)
 
     @classmethod
     def from_config(cls, config: CanonicalStorageConfig) -> "CanonicalStorageRuntime":
