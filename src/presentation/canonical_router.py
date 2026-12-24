@@ -7,7 +7,7 @@ from decimal import Decimal
 from typing import Any, Optional
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from src.infrastructure.canonical.approval_repository import (
@@ -34,6 +34,7 @@ from src.infrastructure.canonical.extended_features_repository import (
     InsufficientCostLayersError,
 )
 from src.infrastructure.canonical.journals_outbox_repository import JournalBalanceError
+from src.infrastructure.canonical.report_repository import ReportValidationError
 from src.infrastructure.canonical.runtime import (
     CanonicalStorageConfig,
     CanonicalStorageRuntime,
@@ -928,3 +929,177 @@ async def decide_approval_request(request_id: str, payload: ApprovalDecisionRequ
     except _APPROVAL_ERRORS as exc:
         raise approval_http_error(exc) from exc
     return approval_request_json(req)
+
+
+# ---------------------------------------------------------------------------
+# Reports (migration 0008). Figures, JSON shapes and CSV bytes come from the schema's functions,
+# so they match every other backend. The roles are those whose ROLE_PERMISSIONS include
+# reports:read, reports:write and finance:read (for ledger reports); a test keeps them in step.
+# They are repeated here because importing auth.security needs the legacy database.
+# ---------------------------------------------------------------------------
+
+LEDGER_REPORTS = {"TRIAL_BALANCE", "INCOME_STATEMENT", "BALANCE_SHEET"}
+REPORT_ROLES = {
+    "reports:read": {"ADMIN", "MANAGER", "ACCOUNTANT", "USER", "VIEWER"},
+    "reports:write": {"ADMIN", "MANAGER", "ACCOUNTANT"},
+    "finance:read": {"ADMIN", "MANAGER", "ACCOUNTANT"},
+}
+
+
+class ReportCreateRequest(BaseModel):
+    tenantId: Optional[str] = None
+    name: str = ""
+    description: Optional[str] = None
+    type: str = ""
+    filters: Any = Field(default_factory=dict)
+
+
+class ReportExecuteRequest(BaseModel):
+    tenantId: Optional[str] = None
+    format: str = "csv"
+
+
+class ReportScheduleRequest(ReportExecuteRequest):
+    cronExpression: str = ""
+    deliveryMethod: str = "INTERNAL"
+
+
+class ReportScheduleActiveRequest(BaseModel):
+    tenantId: Optional[str] = None
+    active: bool = Field(strict=True)
+
+
+def _has_report_permission(request: Request, permission: str) -> bool:
+    return not REPORT_ROLES[permission].isdisjoint(role.upper() for role in _actor_roles(request))
+
+
+def _report_context(request: Request, permission: str) -> tuple[str, CanonicalStorageRuntime]:
+    tenant_id, runtime = _require_canonical_context(request)
+    if not _has_report_permission(request, permission):
+        raise HTTPException(status_code=403, detail=f"Missing required permission: {permission}")
+    return tenant_id, runtime
+
+
+def _may_read(request: Request, kind: str) -> bool:
+    return kind not in LEDGER_REPORTS or _has_report_permission(request, "finance:read")
+
+
+def _refuse_ledger(request: Request, kind: str) -> None:
+    if not _may_read(request, kind):
+        raise HTTPException(status_code=403, detail="Missing required permission: finance:read")
+
+
+async def _report_definition(request: Request, tenant_id: str, runtime: CanonicalStorageRuntime, report_id: str) -> None:
+    kind = next((r["type"] for r in await runtime.reports.list(tenant_id) if r["id"] == report_id), None)
+    if kind is None:
+        raise HTTPException(status_code=404, detail="Report not found")
+    _refuse_ledger(request, kind)
+
+
+async def _report_execution(request: Request, tenant_id: str, runtime: CanonicalStorageRuntime, execution_id: str) -> dict[str, Any]:
+    execution = await runtime.reports.get_execution(tenant_id, execution_id)
+    if execution is None:
+        raise HTTPException(status_code=404, detail="Report not found")
+    _refuse_ledger(request, execution["type"])
+    return execution
+
+
+@router.post("/reports", status_code=201)
+async def create_canonical_report(payload: ReportCreateRequest, request: Request):
+    tenant_id, runtime = _report_context(request, "reports:write")
+    _refuse_body_tenant(tenant_id, payload.tenantId)
+    _refuse_ledger(request, payload.type)
+    try:
+        report = await runtime.reports.create(
+            tenant_id, _actor_id(request), payload.name, payload.description, payload.type, payload.filters)
+    except ReportValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"success": True, "report": report}
+
+
+@router.get("/reports")
+async def list_canonical_reports(request: Request):
+    tenant_id, runtime = _report_context(request, "reports:read")
+    return {"reports": [r for r in await runtime.reports.list(tenant_id) if _may_read(request, r["type"])]}
+
+
+@router.get("/reports/executions")
+async def list_canonical_report_executions(request: Request):
+    tenant_id, runtime = _report_context(request, "reports:read")
+    return {"executions": [e for e in await runtime.reports.list_executions(tenant_id) if _may_read(request, e["type"])]}
+
+
+@router.get("/reports/executions/{execution_id}")
+async def get_canonical_report_execution(execution_id: str, request: Request):
+    tenant_id, runtime = _report_context(request, "reports:read")
+    return {"execution": await _report_execution(request, tenant_id, runtime, execution_id)}
+
+
+@router.get("/reports/executions/{execution_id}/content")
+async def download_canonical_report(execution_id: str, request: Request):
+    tenant_id, runtime = _report_context(request, "reports:read")
+    execution = await _report_execution(request, tenant_id, runtime, execution_id)
+    content = await runtime.reports.content(tenant_id, execution_id)
+    if content is None:
+        raise HTTPException(status_code=409, detail=execution["error"] or "Report export is not completed")
+    return Response(
+        content,
+        media_type="text/csv; charset=utf-8" if execution["format"] == "csv" else "application/json",
+        headers={
+            "Content-Disposition": f'attachment; filename="report-{execution["id"]}.{execution["format"]}"',
+            "Cache-Control": "private, no-store",
+        },
+    )
+
+
+@router.get("/reports/schedules")
+async def list_canonical_report_schedules(request: Request):
+    tenant_id, runtime = _report_context(request, "reports:read")
+    return {"schedules": await runtime.reports.list_schedules(tenant_id)}
+
+
+@router.post("/reports/schedules/{schedule_id}/active")
+async def set_canonical_report_schedule_active(schedule_id: str, payload: ReportScheduleActiveRequest, request: Request):
+    tenant_id, runtime = _report_context(request, "reports:write")
+    _refuse_body_tenant(tenant_id, payload.tenantId)
+    schedule = await runtime.reports.set_schedule_active(tenant_id, schedule_id, payload.active)
+    if schedule is None:
+        raise HTTPException(status_code=404, detail="Schedule not found")
+    return {"schedule": schedule}
+
+
+@router.post("/reports/scheduler/tick")
+async def run_due_canonical_reports(request: Request):
+    tenant_id, runtime = _report_context(request, "reports:write")
+    executions = await runtime.reports.run_due(tenant_id)
+    return {"executions": [e for e in executions if _may_read(request, e["type"])]}
+
+
+@router.post("/reports/{report_id}/execute", status_code=202)
+async def execute_canonical_report(report_id: str, payload: ReportExecuteRequest, request: Request):
+    """Runs the report now. The execution comes back finished: COMPLETED, or FAILED with its reason."""
+    tenant_id, runtime = _report_context(request, "reports:read")
+    _refuse_body_tenant(tenant_id, payload.tenantId)
+    await _report_definition(request, tenant_id, runtime, report_id)
+    try:
+        execution = await runtime.reports.run(tenant_id, _actor_id(request), report_id, payload.format)
+    except ReportValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if execution is None:
+        raise HTTPException(status_code=404, detail="Report not found")
+    return {"success": True, "executionId": execution["id"], "execution": execution}
+
+
+@router.post("/reports/{report_id}/schedule", status_code=201)
+async def schedule_canonical_report(report_id: str, payload: ReportScheduleRequest, request: Request):
+    tenant_id, runtime = _report_context(request, "reports:write")
+    _refuse_body_tenant(tenant_id, payload.tenantId)
+    await _report_definition(request, tenant_id, runtime, report_id)
+    try:
+        schedule = await runtime.reports.schedule(
+            tenant_id, _actor_id(request), report_id, payload.cronExpression, payload.format, payload.deliveryMethod)
+    except ReportValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if schedule is None:
+        raise HTTPException(status_code=404, detail="Report not found")
+    return {"success": True, "schedule": schedule}
