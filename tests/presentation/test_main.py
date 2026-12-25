@@ -6,7 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 import jwt
 
-from src.presentation.main import app, build_event_delivery, shutdown_event
+from src.presentation.main import app, build_event_delivery, lifespan
 from src.infrastructure.auth.identity import jwt_secret
 
 
@@ -226,9 +226,26 @@ def test_cors_headers(test_client):
 
 
 @pytest.mark.asyncio
-async def test_shutdown_event():
-    with patch("src.presentation.main.worker.stop", new_callable=AsyncMock) as mock_worker_stop, \
-         patch("src.presentation.main.publisher.stop", new_callable=AsyncMock) as mock_pub_stop:
-        await shutdown_event()
-        mock_worker_stop.assert_awaited_once()
-        mock_pub_stop.assert_awaited_once()
+async def test_lifespan_starts_and_stops_outbox_worker_and_disposes_pools():
+    mock_publisher = MagicMock()
+    mock_publisher.start = AsyncMock()
+    mock_publisher.stop = AsyncMock()
+    mock_worker = MagicMock()
+    mock_worker.start = AsyncMock()
+    mock_worker.stop = AsyncMock()
+    mock_pool = MagicMock()
+    mock_pool.dispose_all = AsyncMock()
+
+    with patch("src.infrastructure.messaging.settings.outbox_enabled", return_value=True), \
+         patch("src.presentation.main.build_event_delivery", return_value=(mock_publisher, mock_worker)), \
+         patch("src.infrastructure.canonical.runtime.dispose_canonical_runtime", new_callable=AsyncMock) as mock_dispose_canonical, \
+         patch("src.infrastructure.tenant.provisioning.get_tenant_connection_pool", return_value=mock_pool):
+        async with lifespan(app):
+            assert app.state.outbox_enabled is True
+            assert app.state.outbox_worker is mock_worker
+        mock_publisher.start.assert_awaited_once()
+        mock_worker.start.assert_awaited_once()
+        mock_worker.stop.assert_awaited_once()
+        mock_publisher.stop.assert_awaited_once()
+        mock_dispose_canonical.assert_awaited_once()
+        mock_pool.dispose_all.assert_awaited_once()
