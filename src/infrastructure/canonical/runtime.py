@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy.pool import NullPool
 
 from src.infrastructure.canonical.approval_repository import CanonicalApprovalRepository
 from src.infrastructure.canonical.catalog_stock_repository import CanonicalCatalogStockRepository
@@ -87,7 +88,13 @@ class CanonicalStorageRuntime:
     def from_config(cls, config: CanonicalStorageConfig) -> "CanonicalStorageRuntime":
         if not config.is_canonical or not config.database_url:
             raise RuntimeError("CanonicalStorageRuntime requires STORAGE_MODE=canonical and a database URL")
-        engine = create_async_engine(to_asyncpg_dsn(config.database_url))
+        dsn = to_asyncpg_dsn(config.database_url)
+        engine_kwargs: dict = {}
+        if os.getenv("AWS_LAMBDA_FUNCTION_NAME") or os.getenv("SERVERLESS", "").lower() == "true":
+            engine_kwargs["poolclass"] = NullPool
+            if dsn.startswith("postgresql+asyncpg://"):
+                engine_kwargs["connect_args"] = {"statement_cache_size": 0}
+        engine = create_async_engine(dsn, **engine_kwargs)
         return cls(engine=engine, schema=config.schema)
 
     async def dispose(self) -> None:

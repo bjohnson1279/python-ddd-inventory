@@ -11,7 +11,13 @@ async def lifespan(app: FastAPI):
     app.state.outbox_enabled = outbox_enabled()
     app.state.outbox_worker = None
     if not app.state.outbox_enabled:
-        yield
+        try:
+            yield
+        finally:
+            from src.infrastructure.canonical.runtime import dispose_canonical_runtime
+            await dispose_canonical_runtime()
+            from src.infrastructure.tenant.provisioning import get_tenant_connection_pool
+            await get_tenant_connection_pool().dispose_all()
         return
     publisher, worker = build_event_delivery()
     try:
@@ -25,6 +31,10 @@ async def lifespan(app: FastAPI):
         finally:
             await publisher.stop()
             app.state.outbox_worker = None
+            from src.infrastructure.canonical.runtime import dispose_canonical_runtime
+            await dispose_canonical_runtime()
+            from src.infrastructure.tenant.provisioning import get_tenant_connection_pool
+            await get_tenant_connection_pool().dispose_all()
 
 from src.infrastructure.messaging.kafka_publisher import KafkaPublisher
 from src.application.workers.outbox_worker import OutboxWorker
@@ -106,8 +116,9 @@ app.include_router(conformance_router, prefix='/api')
 from src.presentation.advanced_capabilities_router import router as advanced_capabilities_router
 app.include_router(advanced_capabilities_router)
 app.include_router(advanced_capabilities_router, prefix='/api')
-from src.presentation.websockets import router as websockets_router
-app.include_router(websockets_router)
+if os.getenv('DISABLE_WEBSOCKETS', '').lower() != 'true':
+    from src.presentation.websockets import router as websockets_router
+    app.include_router(websockets_router)
 
 @app.middleware('http')
 async def authenticate(request: Request, call_next):
@@ -195,25 +206,6 @@ app.include_router(crdt_router)
 
 from src.presentation.autonomous_router import router as autonomous_router
 app.include_router(autonomous_router)
-
-publisher = KafkaPublisher()
-worker = OutboxWorker(publisher)
-
-import asyncio
-
-@app.on_event('startup')
-async def startup_event():
-    await publisher.start()
-    asyncio.create_task(worker.start())
-
-@app.on_event('shutdown')
-async def shutdown_event():
-    await worker.stop()
-    await publisher.stop()
-    from src.infrastructure.canonical.runtime import dispose_canonical_runtime
-    await dispose_canonical_runtime()
-    from src.infrastructure.tenant.provisioning import get_tenant_connection_pool
-    await get_tenant_connection_pool().dispose_all()
 
 app.include_router(aging_router, prefix='/api')
 app.include_router(offline_sync_router, prefix='/api')
