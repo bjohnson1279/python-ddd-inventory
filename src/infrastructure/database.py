@@ -1,8 +1,14 @@
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
 from sqlalchemy.orm import declarative_base, sessionmaker
+from sqlalchemy.pool import NullPool
 from sqlalchemy import text
 from fastapi import Header, Request, HTTPException, status
 import os
+
+
+def is_serverless_env() -> bool:
+    return bool(os.getenv("AWS_LAMBDA_FUNCTION_NAME")) or os.getenv("SERVERLESS", "").lower() == "true"
+
 
 # Security: Do not add fallback default credentials here to prevent hardcoded secrets
 DATABASE_URL = os.getenv('DATABASE_URL')
@@ -11,7 +17,13 @@ if not DATABASE_URL:
 if DATABASE_URL.startswith('postgresql://'):
     DATABASE_URL = DATABASE_URL.replace('postgresql://', 'postgresql+asyncpg://', 1)
 
-engine = create_async_engine(DATABASE_URL, echo=False)
+_engine_kwargs: dict = {"echo": False}
+if is_serverless_env():
+    _engine_kwargs["poolclass"] = NullPool
+    if DATABASE_URL.startswith("postgresql+asyncpg://"):
+        _engine_kwargs["connect_args"] = {"statement_cache_size": 0}
+
+engine = create_async_engine(DATABASE_URL, **_engine_kwargs)
 async_session = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
 Base = declarative_base()
