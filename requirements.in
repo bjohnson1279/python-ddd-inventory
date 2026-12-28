@@ -14,5 +14,5 @@ opentelemetry-instrumentation-fastapi>=0.41b0
 strawberry-graphql>=0.345.4
 psutil
 PyJWT>=2.15.1,<3
-aiokafka>=0.12,<0.15
+aiokafka>=0.15.0,<0.16
 mangum>=0.18.0
