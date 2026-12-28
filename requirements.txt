@@ -4,7 +4,7 @@
 #
 #    pip-compile --strip-extras requirements.in
 #
-aiokafka==0.14.0
+aiokafka==0.15.0
     # via -r requirements.in
 aiosqlite==0.22.1
     # via -r requirements.in
@@ -19,8 +19,6 @@ anyio==4.16.0
     #   starlette
 asgiref==3.14.0
     # via opentelemetry-instrumentation-asgi
-async-timeout==5.0.1
-    # via aiokafka
 asyncpg==0.32.0
     # via -r requirements.in
 certifi==2026.11.20
@@ -84,7 +82,6 @@ opentelemetry-util-http==0.67b2
     #   opentelemetry-instrumentation-fastapi
 packaging==26.4
     # via
-    #   aiokafka
     #   opentelemetry-instrumentation
     #   pytest
     #   strawberry-graphql
@@ -120,7 +117,6 @@ strawberry-graphql==0.350.0
     # via -r requirements.in
 typing-extensions==4.16.0
     # via
-    #   aiokafka
     #   anyio
     #   cross-web
     #   fastapi
