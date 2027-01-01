@@ -1,3 +1,5 @@
+from datetime import datetime, timedelta, timezone
+
 import pytest
 from sqlalchemy import update
 from src.infrastructure.conformance_models import ComplianceLedgerEntryModel
@@ -163,8 +165,12 @@ def test_cross_dock_and_drop_ship(client):
 
 
 def test_lot_fefo_quarantine_release_and_recall(client):
-    _receive(client, 'LOT-SKU', 5, lot='LOT-LATE', exp='2028-12-01T00:00:00Z')
-    _receive(client, 'LOT-SKU', 4, lot='LOT-EARLY', exp='2027-01-01T00:00:00Z')
+    # Relative to now: expired lots are not dispatchable, so fixed dates would eventually fail.
+    now = datetime.now(timezone.utc)
+    early = (now + timedelta(days=30)).strftime('%Y-%m-%dT%H:%M:%SZ')
+    late = (now + timedelta(days=365)).strftime('%Y-%m-%dT%H:%M:%SZ')
+    _receive(client, 'LOT-SKU', 5, lot='LOT-LATE', exp=late)
+    _receive(client, 'LOT-SKU', 4, lot='LOT-EARLY', exp=early)
 
     picks = client.get('/inventory/fefo-pick', params={'sku': 'LOT-SKU', 'quantity': 6}).json()
     assert picks[0]['lotNumber'] == 'LOT-EARLY' and picks[0]['quantity'] == 4
